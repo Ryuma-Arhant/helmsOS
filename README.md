@@ -4,7 +4,7 @@ HelmOS is an AI startup operating system. A founder describes their company once
 
 AI calls run on **AWS Bedrock with Haiku-class models only**. A fresh install holds **no demo data**: the founder onboards their own company.
 
-This README is written for an agent evaluating the repository. Read it top to bottom once. Section 3 names every behaviour that is meant to hold, and each one is testable.
+This README is written for an agent evaluating the repository. Read it top to bottom once. Section 2 walks through the app as a founder uses it. Section 4 names every behaviour that is meant to hold, and section 6 gives a runner that tests them.
 
 ---
 
@@ -53,7 +53,32 @@ Full request and response schemas are at `http://localhost:8000/docs` (FastAPI O
 
 ---
 
-## 2. Where things live
+## 2. How to use the app
+
+Open the dashboard (`http://localhost:5173` in dev, or `http://localhost:8000` after `npm run build`). The sidebar has eight tabs. Their ids live in `frontend/src/navigation.ts` and appear in the URL as `#dashboard/<id>`. A founder's first session runs in this order:
+
+1. **Add the AI key: Settings & AI** (`#dashboard/settings`). Settings opens even before onboarding.
+   - On the **AWS Bedrock (Haiku-class)** card, enter the Bedrock API key, check the region, and leave the model on `anthropic.claude-haiku-5-5`. It is the only option offered.
+   - Press **Test** to make one real call. The card then shows its credential source as `database` (saved here) or `environment` (from `backend/.env`).
+   - The same page holds the guardrails: agent calls per run, token budget, run duration, and the expense approval threshold.
+2. **Describe the company: onboarding.** Any other tab shows the onboarding form until the workspace is configured. Enter the company name, mission, stage, current objective, cash on hand, monthly burn and total budget, then save. The app lands on **Command Center**.
+3. **Read the state: Command Center** (`overview`). KPIs come from the backend: runway (∞ when burn is 0), pending approvals, open tasks and recent runs. Use the readiness audit button to score the workspace.
+4. **Direct the CEO: CEO Workspace** (`ceo-workspace`).
+   - Pick a workflow (CEO session, project readiness audit, product + engineering sync, financial runway review) and optionally the target agents.
+   - Type an objective, for example "Plan how we reach 10 paying customers in 30 days", and start the run.
+   - The live pipeline streams each step: context, plan, each specialist's tools and verification, then the CEO's consolidated answer. **Cancel** stops it between steps.
+   - If the provider fails, a banner shows the exact error and offers **Retry with local engine**. That is the only path to the offline engine.
+5. **Decide: Approval Center** (`approvals`). Sensitive proposals wait here: expenses over the threshold, mission and OKR changes, releases, billing, payroll, deletions and external API calls. Each one can be inspected, its JSON payload edited, and then **approved**, **rejected** or sent back with **changes requested**. Approving executes the action once and shows the verification result.
+6. **Run the work: Tasks & Projects** (`tasks`). Specialists create tasks with codes such as `ENG-001`. Tasks can also be added, edited, filtered and moved through `assigned → in_progress → blocked/done` by hand.
+7. **Tune the team: Agent Management** (`agents`). Inspect each agent's responsibilities, permissions and execution history, switch it dormant or active, and set a preferred model (Haiku-class only).
+8. **Keep memory current: Company Memory** (`memory`). Edit the mission, vision, stage, OKRs, finances, team and departments. Unsaved edits survive background refreshes.
+9. **Audit: Reports & History** (`reports`). Review CEO runs, agent executions, verified and failed actions, decisions and approval history, and open any vault Markdown file, such as `COMPANY_STATE.md` or a run report.
+
+Errors appear as toasts that stay until dismissed, and a failed refresh shows a banner above the page. When the expected result of a step does not appear, look for one of those messages first.
+
+---
+
+## 3. Where things live
 
 | Concept | Backend | Frontend |
 |---|---|---|
@@ -76,7 +101,7 @@ Service paths are under `backend/app/`. Frontend paths are under `frontend/src/`
 
 ---
 
-## 3. Behaviour that must hold
+## 4. Behaviour that must hold
 
 Each invariant names where it is enforced. These are the claims to test.
 
@@ -135,7 +160,7 @@ Each invariant names where it is enforced. These are the claims to test.
 
 ---
 
-## 4. Domain terms
+## 5. Domain terms
 
 - **Workspace**: one company: mission, objective, stage, finances, OKRs (key results), team, departments. Also called Company Memory.
 - **CEO Run**: one founder objective processed end to end. It has a plan, specialist executions, a consolidated CEO synthesis, decisions, and a vault artifact.
@@ -146,11 +171,49 @@ Each invariant names where it is enforced. These are the claims to test.
 
 ---
 
-## 5. Tests and known limitations
+## 6. Test tasks and known limitations
+
+### Run every test task
+
+```bash
+cd backend
+.venv/bin/python scripts/run_test_tasks.py              # 20 offline tasks, no model calls
+.venv/bin/python scripts/run_test_tasks.py --live       # adds real Bedrock Haiku tasks (key in backend/.env)
+.venv/bin/python scripts/run_test_tasks.py --only T12   # one task
+```
+
+The runner starts its own server on a free port with a fresh temporary `DATA_DIR`, so it never touches the real database. It prints `PASS` or `FAIL` per task, followed by `N/N tasks passed`, and exits 0 only when all pass. Each task is a function in `backend/scripts/run_test_tasks.py`. Read one to see its exact requests and assertions.
+
+| Task | Proves (section 4 invariant) |
+|---|---|
+| T01 | API up; Bedrock is the default provider (3) |
+| T02 | Fresh install has no demo data (1) |
+| T03 | Onboarding sets `is_configured` (2) |
+| T04 | Bedrock refuses non-Haiku models (4) |
+| T05 | Anthropic, OpenAI and Gemini refuse high-tier models (4) |
+| T06 | Bedrock region must be a real AWS region code |
+| T07 | A run with no key fails with `configuration_error`, no silent fallback (5) |
+| T08 | Retry with local engine is explicit and completes (5) |
+| T09 | A run's stream ends on exactly one terminal event and closes (8, 9) |
+| T10 | The CEO agent is freed after a run (8) |
+| T11 | Workflows come from the backend |
+| T12 | 403 before approval; approving executes once; `/execute` is idempotent (13, 14) |
+| T13 | Non-numeric, infinite, negative and overdraft amounts return 422 |
+| T14 | Six simultaneous approvals produce one execution (13) |
+| T15 | `changes_requested` counts as pending; an edited payload replaces the original (12, 15, 20) |
+| T16 | Runway is `null` (∞) at zero burn (20) |
+| T17 | Task codes never repeat after a delete (19) |
+| T18 | Execution guardrails save and reject invalid values (17) |
+| T19 | Vault blocks path traversal |
+| T20 | Reports serve run, execution, approval and decision history |
+| L01 | `--live`: one real Haiku call through Bedrock |
+| L02 | `--live`: a full CEO run on Bedrock Haiku completes |
+
+### Known limitations
 
 The repository is honest about its own gaps. Confirm or refute each item.
 
-- **The automated test suite is out of date.** `backend/tests/test_helmos_backend.py` fails at import: it references `ModularLLMClient`, which was removed when the provider seam replaced it. It also asserts the old demo company. The frontend has no test runner. The behaviour in section 3 was checked manually against a live server on a fresh database, without a real Bedrock key.
+- **The legacy pytest file is out of date.** `backend/tests/test_helmos_backend.py` fails at import: it references `ModularLLMClient`, which the provider seam replaced, and it asserts the old demo company. Use the task runner above instead. The frontend has no test runner.
 - **Cancel is cooperative and lets the in-flight specialist finish its side effects.** A task or vault file can still appear just after `POST /runs/{id}/cancel`.
 - **On LLM providers the chosen workflow's preset agents and `target_agents` steer only the local engine.** The model picks specialists itself.
 - **Approvals whose payload changes nothing** (for example `update_billing` without an amount) are still reported as executed and verified.
