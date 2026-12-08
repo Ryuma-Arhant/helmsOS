@@ -1,50 +1,66 @@
 import React, { useState } from 'react';
 import { Check, Edit3, ShieldAlert, ShieldCheck, X } from 'lucide-react';
-import { api } from '../api/client';
-import type { ApprovalRequest } from '../types';
+import { useApprovals, useDecideApproval, useSystemSettings } from '../api/queries';
+import type { ApprovalDecision, ApprovalRequest, JsonObject } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { QueryGate } from '../components/QueryGate';
+import { errorMessage, useNotify } from '../components/Notices';
 
-interface Props {
-  approvals: ApprovalRequest[];
-  onRefresh: () => void;
+/** Approval statuses still waiting on the founder. */
+const AWAITING_FOUNDER: ReadonlyArray<ApprovalRequest['status']> = ['pending', 'changes_requested'];
+
+/** Parses the payload editor's text. The result replaces the stored payload, so it must be a whole object. */
+function parsePayload(text: string): JsonObject {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('The action payload must be a JSON object.');
+  }
+  return parsed as JsonObject;
 }
 
-export const ApprovalsPage: React.FC<Props> = ({ approvals, onRefresh }) => {
+export const ApprovalsPage: React.FC = () => {
+  const approvalsQuery = useApprovals();
+  return (
+    <QueryGate query={approvalsQuery} what="approvals">
+      {(approvals) => <ApprovalsView approvals={approvals} />}
+    </QueryGate>
+  );
+};
+
+const ApprovalsView: React.FC<{ approvals: ApprovalRequest[] }> = ({ approvals }) => {
   const [notes, setNotes] = useState<Record<number, string>>({});
   const [payloadEdits, setPayloadEdits] = useState<Record<number, string>>({});
   const [editingId, setEditingId] = useState<number | null>(null);
   const [rejectTarget, setRejectTarget] = useState<ApprovalRequest | null>(null);
-  const [error, setError] = useState('');
-  const [busyId, setBusyId] = useState<number | null>(null);
+  const decide = useDecideApproval();
+  const notify = useNotify();
+  const threshold = useSystemSettings().data?.execution_limits.expense_approval_threshold_usd;
+  const busyId = decide.isPending ? decide.variables?.id ?? null : null;
 
-  const pending = approvals.filter((a) => a.status === 'pending' || a.status === 'changes_requested');
-  const history = approvals.filter((a) => a.status === 'approved' || a.status === 'rejected');
+  const pending = approvals.filter((a) => AWAITING_FOUNDER.includes(a.status));
+  const history = approvals.filter((a) => !AWAITING_FOUNDER.includes(a.status));
 
-  const handleDecide = async (
-    app: ApprovalRequest,
-    decision: 'approved' | 'rejected' | 'changes_requested',
-  ) => {
-    setError('');
-    setBusyId(app.id);
-    try {
-      let modifiedPayload: Record<string, any> | undefined;
-      if (editingId === app.id && payloadEdits[app.id]) {
-        modifiedPayload = JSON.parse(payloadEdits[app.id]);
+  const handleDecide = (app: ApprovalRequest, decision: ApprovalDecision['decision']) => {
+    let modified_payload: JsonObject | undefined;
+    if (editingId === app.id && payloadEdits[app.id] !== undefined) {
+      try {
+        modified_payload = parsePayload(payloadEdits[app.id]);
+      } catch (err) {
+        notify.error('Invalid action payload', errorMessage(err));
+        return;
       }
-      await api.decideApproval(app.id, {
-        decision,
-        reviewer_note: notes[app.id] || '',
-        modified_payload: modifiedPayload,
-      });
-      setEditingId(null);
-      setRejectTarget(null);
-      onRefresh();
-    } catch (err: any) {
-      setError(err.message || 'Approval action failed');
-    } finally {
-      setBusyId(null);
     }
+    decide.mutate(
+      { id: app.id, decision: { decision, reviewer_note: notes[app.id] || '', modified_payload } },
+      {
+        onSuccess: () => {
+          setEditingId(null);
+          setRejectTarget(null);
+        },
+        onError: () => setRejectTarget(null),
+      },
+    );
   };
 
   return (
@@ -56,16 +72,13 @@ export const ApprovalsPage: React.FC<Props> = ({ approvals, onRefresh }) => {
         <div>
           <h1 className="text-lg font-black uppercase tracking-tight text-[#0A0A0A]">Approval Center</h1>
           <p className="text-xs text-[#6F6F6B] mt-0.5 leading-relaxed">
-            Backend <code className="font-mono text-[#0A0A0A] font-semibold">PolicyEngine</code> blocks autonomous agent execution for
-            expenses &gt; $500, payroll/billing updates, public releases, mission/OKR shifts, deletions, agent
-            activation, and external API mutations until signed off here.
+            Agent-proposed actions pause here until you sign off: expenses
+            {threshold !== undefined ? ` over $${threshold.toLocaleString('en-US')}` : ' over the configured threshold'},
+            payroll and billing updates, public releases, mission and OKR changes, and external API mutations.
+            Approving executes the action once and verifies it.
           </p>
         </div>
       </div>
-
-      {error && (
-        <div className="bg-rose-500/10 border border-rose-700/35 text-rose-900 text-xs rounded-lg p-3">{error}</div>
-      )}
 
       {/* Pending Queue */}
       <div className="space-y-3">

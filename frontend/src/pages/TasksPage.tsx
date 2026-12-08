@@ -1,16 +1,22 @@
 import React, { useState } from 'react';
 import { Edit2, GitCommit, List, Plus, Search, Trash2, X } from 'lucide-react';
-import { api } from '../api/client';
+import { useCreateTask, useDeleteTask, useTasks, useUpdateTask } from '../api/queries';
 import type { Task } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { QueryGate } from '../components/QueryGate';
+import { TASK_OWNERS, TASK_PRIORITIES, TASK_STATUSES, pickOption } from '../constants';
 
-interface Props {
-  tasks: Task[];
-  onRefresh: () => void;
-}
+export const TasksPage: React.FC = () => {
+  const tasksQuery = useTasks();
+  return (
+    <QueryGate query={tasksQuery} what="tasks">
+      {(tasks) => <TasksView tasks={tasks} />}
+    </QueryGate>
+  );
+};
 
-export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
+const TasksView: React.FC<{ tasks: Task[] }> = ({ tasks }) => {
   const [search, setSearch] = useState('');
   const [filterAgent, setFilterAgent] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
@@ -25,12 +31,16 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [assignedAgent, setAssignedAgent] = useState('engineering');
-  const [priority, setPriority] = useState('medium');
+  const [priority, setPriority] = useState<Task['priority']>('medium');
   const [acceptanceCriteria, setAcceptanceCriteria] = useState('');
   const [dueDate, setDueDate] = useState('');
   const [deps, setDeps] = useState('');
   const [resultText, setResultText] = useState('');
-  const [saving, setSaving] = useState(false);
+
+  const createTask = useCreateTask();
+  const updateTask = useUpdateTask();
+  const deleteTask = useDeleteTask();
+  const saving = createTask.isPending || updateTask.isPending;
 
   const filtered = tasks.filter((t) => {
     if (filterAgent !== 'all' && t.assigned_agent !== filterAgent) return false;
@@ -73,52 +83,39 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
     setShowModal(true);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
-    setSaving(true);
-    try {
-      const depList = deps.split(',').map((s) => s.trim()).filter(Boolean);
-      if (editingTask) {
-        await api.updateTask(editingTask.id, {
-          title: title.trim(),
-          description: description.trim(),
-          assigned_agent: assignedAgent,
-          priority,
-          acceptance_criteria: acceptanceCriteria.trim(),
-          due_date: dueDate,
-          dependencies: depList,
-          result: resultText.trim(),
-        });
-      } else {
-        await api.createTask({
-          title: title.trim(),
-          description: description.trim(),
-          assigned_agent: assignedAgent,
-          priority,
-          acceptance_criteria: acceptanceCriteria.trim(),
-          due_date: dueDate,
-          dependencies: depList,
-        });
-      }
-      setShowModal(false);
-      onRefresh();
-    } finally {
-      setSaving(false);
+    const fields = {
+      title: title.trim(),
+      description: description.trim(),
+      assigned_agent: assignedAgent,
+      priority,
+      acceptance_criteria: acceptanceCriteria.trim(),
+      due_date: dueDate,
+      dependencies: deps.split(',').map((s) => s.trim()).filter(Boolean),
+    };
+    const close = { onSuccess: () => setShowModal(false) };
+    if (editingTask) {
+      updateTask.mutate({ id: editingTask.id, payload: { ...fields, result: resultText.trim() } }, close);
+    } else {
+      createTask.mutate(fields, close);
     }
   };
 
-  const handleStatusChange = async (t: Task, newStatus: string) => {
-    await api.updateTask(t.id, { status: newStatus });
-    onRefresh();
+  const handleStatusChange = (t: Task, status: Task['status']) => {
+    updateTask.mutate({ id: t.id, payload: { status } });
   };
 
-  const handleDeleteConfirm = async () => {
+  const handleDeleteConfirm = () => {
     if (!deleteTarget) return;
-    await api.deleteTask(deleteTarget.id);
-    if (selectedTask?.id === deleteTarget.id) setSelectedTask(null);
-    setDeleteTarget(null);
-    onRefresh();
+    const target = deleteTarget;
+    deleteTask.mutate(target.id, {
+      onSuccess: () => {
+        if (selectedTask?.id === target.id) setSelectedTask(null);
+        setDeleteTarget(null);
+      },
+    });
   };
 
   const taskByCode = Object.fromEntries(tasks.map((t) => [t.code, t]));
@@ -177,13 +174,11 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
           className="border border-[rgba(10,10,10,0.2)] rounded-lg px-2.5 py-1.5 bg-[#F5F3EF] text-[#0A0A0A]"
         >
           <option value="all">All Agents</option>
-          <option value="ceo">CEO</option>
-          <option value="product">Product</option>
-          <option value="engineering">Engineering</option>
-          <option value="ops">Operations</option>
-          <option value="finance">Finance</option>
-          <option value="growth">Growth</option>
-          <option value="founder">Founder</option>
+          {TASK_OWNERS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
         </select>
         <select
           value={filterStatus}
@@ -191,11 +186,11 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
           className="border border-[rgba(10,10,10,0.2)] rounded-lg px-2.5 py-1.5 bg-[#F5F3EF] text-[#0A0A0A]"
         >
           <option value="all">All Statuses</option>
-          <option value="assigned">Assigned</option>
-          <option value="in_progress">In Progress</option>
-          <option value="blocked">Blocked</option>
-          <option value="completed">Completed</option>
-          <option value="cancelled">Cancelled</option>
+          {TASK_STATUSES.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
         </select>
         <select
           value={filterPriority}
@@ -203,10 +198,11 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
           className="border border-[rgba(10,10,10,0.2)] rounded-lg px-2.5 py-1.5 bg-[#F5F3EF] text-[#0A0A0A]"
         >
           <option value="all">All Priorities</option>
-          <option value="critical">Critical</option>
-          <option value="high">High</option>
-          <option value="medium">Medium</option>
-          <option value="low">Low</option>
+          {TASK_PRIORITIES.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
         </select>
         <span className="text-[#6F6F6B] font-mono">{filtered.length} shown</span>
       </div>
@@ -255,14 +251,17 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
                       <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
                         <select
                           value={t.status}
-                          onChange={(e) => handleStatusChange(t, e.target.value)}
+                          onChange={(e) => {
+                            const status = pickOption(TASK_STATUSES, e.target.value);
+                            if (status) handleStatusChange(t, status);
+                          }}
                           className="border border-[rgba(10,10,10,0.2)] rounded px-2 py-1 bg-[#F5F3EF] text-[#0A0A0A] text-xs"
                         >
-                          <option value="assigned">Assigned</option>
-                          <option value="in_progress">In Progress</option>
-                          <option value="blocked">Blocked</option>
-                          <option value="completed">Completed</option>
-                          <option value="cancelled">Cancelled</option>
+                          {TASK_STATUSES.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
                         </select>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
@@ -415,26 +414,25 @@ export const TasksPage: React.FC<Props> = ({ tasks, onRefresh }) => {
                     onChange={(e) => setAssignedAgent(e.target.value)}
                     className="w-full border border-[rgba(10,10,10,0.2)] bg-[#FAF8F5] text-[#0A0A0A] rounded-lg px-3 py-2 text-sm"
                   >
-                    <option value="product">Product</option>
-                    <option value="engineering">Engineering</option>
-                    <option value="ops">Operations</option>
-                    <option value="finance">Finance</option>
-                    <option value="growth">Growth</option>
-                    <option value="ceo">CEO</option>
-                    <option value="founder">Founder</option>
+                    {TASK_OWNERS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
                   </select>
                 </div>
                 <div>
                   <label className="block font-bold text-[#0A0A0A] mb-1">Priority</label>
                   <select
                     value={priority}
-                    onChange={(e) => setPriority(e.target.value)}
+                    onChange={(e) => setPriority(pickOption(TASK_PRIORITIES, e.target.value) ?? priority)}
                     className="w-full border border-[rgba(10,10,10,0.2)] bg-[#FAF8F5] text-[#0A0A0A] rounded-lg px-3 py-2 text-sm"
                   >
-                    <option value="low">Low</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                    <option value="critical">Critical</option>
+                    {TASK_PRIORITIES.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
                   </select>
                 </div>
               </div>

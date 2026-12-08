@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -11,33 +11,26 @@ import {
   ShieldCheck,
   TrendingUp,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { DashboardSummary, ReadinessReport, Task } from '../types';
+import { useRunReadinessAudit, useTasks } from '../api/queries';
+import type { DashboardSummary } from '../types';
+import type { Tab } from '../navigation';
 import { StatusBadge } from '../components/StatusBadge';
+import { QueryGate } from '../components/QueryGate';
+import { formatRunway } from '../format';
 import { RunwayProjectionChart, TaskDistributionChart } from '../components/Charts';
 
 interface Props {
   dashboard: DashboardSummary;
-  allTasks: Task[];
-  onNavigate: (tab: string) => void;
-  onRefresh: () => void;
+  onNavigate: (tab: Tab) => void;
 }
 
-export const OverviewPage: React.FC<Props> = ({ dashboard, allTasks, onNavigate, onRefresh }) => {
+export const OverviewPage: React.FC<Props> = ({ dashboard, onNavigate }) => {
   const { workspace, metrics, agents, recent_decisions, recent_activity, pending_approvals, recent_runs } = dashboard;
-  const [audit, setAudit] = useState<ReadinessReport | null>(null);
-  const [auditing, setAuditing] = useState(false);
-
-  const handleAudit = async () => {
-    setAuditing(true);
-    try {
-      const report = await api.runReadinessAudit();
-      setAudit(report);
-      onRefresh();
-    } finally {
-      setAuditing(false);
-    }
-  };
+  const tasksQuery = useTasks();
+  const auditMutation = useRunReadinessAudit();
+  const audit = auditMutation.data;
+  const auditing = auditMutation.isPending;
+  const handleAudit = () => auditMutation.mutate();
 
   return (
     <div className="space-y-6">
@@ -104,7 +97,7 @@ export const OverviewPage: React.FC<Props> = ({ dashboard, allTasks, onNavigate,
         <MetricCard
           label="Open Tasks"
           value={String(metrics.open_tasks)}
-          sub="Assigned or in progress"
+          sub="Open (assigned, in progress, blocked)"
           icon={<ClipboardList className="w-4 h-4 text-[#6F6F6B]" />}
           onClick={() => onNavigate('tasks')}
         />
@@ -117,7 +110,7 @@ export const OverviewPage: React.FC<Props> = ({ dashboard, allTasks, onNavigate,
         />
         <MetricCard
           label="Cash Runway"
-          value={`${metrics.runway_months} mo`}
+          value={formatRunway(metrics.runway_months)}
           sub={`$${workspace.monthly_burn.toLocaleString('en-US')}/mo burn`}
           icon={<TrendingUp className="w-4 h-4 text-emerald-800" />}
           onClick={() => onNavigate('memory')}
@@ -151,7 +144,9 @@ export const OverviewPage: React.FC<Props> = ({ dashboard, allTasks, onNavigate,
               Inspect Tasks
             </button>
           </div>
-          <TaskDistributionChart tasks={allTasks} agents={agents} />
+          <QueryGate query={tasksQuery} what="tasks">
+            {(tasks) => <TaskDistributionChart tasks={tasks} agents={agents} />}
+          </QueryGate>
         </div>
       </div>
 

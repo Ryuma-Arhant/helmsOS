@@ -1,141 +1,119 @@
 import type {
   Agent,
-  AgentExecution,
+  AgentDetail,
+  ApprovalDecision,
   ApprovalRequest,
   CEORun,
   DashboardSummary,
+  ExecutionLimits,
   ProviderInfo,
+  ProviderKey,
   ProviderTestResult,
+  ProviderUpdate,
   ReadinessReport,
   ReportsPayload,
+  RunStart,
   SystemSettings,
   Task,
+  TaskCreate,
+  TaskUpdate,
+  VaultFile,
+  Workflow,
   Workspace,
+  WorkspaceUpdate,
 } from '../types';
 
-const API_BASE = '/api';
+export const API_BASE = '/api';
+
+/** A non-2xx response. `message` carries the backend's `detail` when it sent one. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+function detailMessage(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const { detail, message } = body as { detail?: unknown; message?: unknown };
+  if (typeof detail === 'string') return detail;
+  // FastAPI validation errors: detail is a list of {msg, loc}.
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((d) => (typeof d === 'object' && d !== null && 'msg' in d ? String((d as { msg: unknown }).msg) : ''))
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join('; ');
+  }
+  if (typeof message === 'string') return message;
+  return null;
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
-      const body = await res.json();
-      msg = body.detail || body.message || msg;
+      msg = detailMessage(await res.json()) ?? msg;
     } catch {
-      // ignore parse failure
+      // Body was not JSON; keep the status message.
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
-  return res.json();
+  return res.json() as Promise<T>;
 }
 
+const json = (method: string, body: unknown): RequestInit => ({ method, body: JSON.stringify(body) });
+
 export const api = {
-  getHealth: () =>
-    request<{
-      status: string;
-      product: string;
-      version: string;
-      env: string;
-      ai_provider: string;
-      ai_model: string;
-      execution_mode: string;
-      external_llm_configured: boolean;
-    }>('/health'),
-
   getDashboard: () => request<DashboardSummary>('/dashboard'),
-  getWorkspaces: () => request<Workspace[]>('/workspaces'),
-  createWorkspace: (payload: Partial<Workspace> & { name: string }) =>
-    request<Workspace>('/workspaces', { method: 'POST', body: JSON.stringify(payload) }),
-  updateWorkspace: (payload: Record<string, any>) =>
-    request<Workspace>('/workspaces/active', { method: 'PATCH', body: JSON.stringify(payload) }),
-  runReadinessAudit: () =>
-    request<ReadinessReport>('/workspaces/active/readiness', { method: 'POST' }),
+  updateWorkspace: (payload: WorkspaceUpdate) => request<Workspace>('/workspaces/active', json('PATCH', payload)),
+  runReadinessAudit: () => request<ReadinessReport>('/workspaces/active/readiness', { method: 'POST' }),
 
-  // Provider Management & System Settings
+  // Providers & system settings
   getProviders: () => request<ProviderInfo[]>('/providers'),
-  updateProvider: (
-    providerKey: string,
-    payload: {
-      api_key?: string;
-      clear_api_key?: boolean;
-      model?: string;
-      base_url?: string;
-      is_enabled?: boolean;
-      activate?: boolean;
-    },
-  ) => request<ProviderInfo>(`/providers/${providerKey}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  testProvider: (providerKey: string) =>
+  updateProvider: (providerKey: ProviderKey, payload: ProviderUpdate) =>
+    request<ProviderInfo>(`/providers/${providerKey}`, json('PUT', payload)),
+  testProvider: (providerKey: ProviderKey) =>
     request<ProviderTestResult>(`/providers/${providerKey}/test`, { method: 'POST' }),
   getSystemSettings: () => request<SystemSettings>('/settings/system'),
-  updateExecutionLimits: (payload: Partial<SystemSettings['execution_limits']>) =>
-    request<SystemSettings['execution_limits']>('/settings/execution', {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  updateExecutionLimits: (payload: Partial<ExecutionLimits>) =>
+    request<ExecutionLimits>('/settings/execution', json('PATCH', payload)),
 
   // Agents
-  getAgents: () => request<Agent[]>('/agents'),
-  getAgentDetail: (key: string) =>
-    request<{ agent: Agent; executions: AgentExecution[]; tasks: Task[] }>(`/agents/${key}`),
+  getAgentDetail: (key: string) => request<AgentDetail>(`/agents/${key}`),
   updateAgent: (
     key: string,
-    payload: {
-      status?: 'active' | 'dormant';
-      role?: string;
-      description?: string;
-      responsibilities?: string[];
-      preferred_provider?: string;
-      preferred_model?: string;
-    },
-  ) => request<Agent>(`/agents/${key}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+    payload: Partial<Pick<Agent, 'status' | 'role' | 'description' | 'responsibilities' | 'preferred_provider' | 'preferred_model'>>,
+  ) => request<Agent>(`/agents/${key}`, json('PATCH', payload)),
 
   // Tasks
-  getTasks: (params?: { status?: string; agent?: string }) => {
-    const qs = new URLSearchParams();
-    if (params?.status) qs.set('status', params.status);
-    if (params?.agent) qs.set('agent', params.agent);
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<Task[]>(`/tasks${suffix}`);
-  },
-  createTask: (payload: {
-    title: string;
-    description: string;
-    assigned_agent: string;
-    priority: string;
-    acceptance_criteria?: string;
-    due_date?: string;
-    dependencies?: string[];
-  }) => request<Task>('/tasks', { method: 'POST', body: JSON.stringify(payload) }),
-  updateTask: (id: number, payload: Record<string, any>) =>
-    request<Task>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  getTasks: () => request<Task[]>('/tasks'),
+  createTask: (payload: TaskCreate) => request<Task>('/tasks', json('POST', payload)),
+  updateTask: (id: number, payload: TaskUpdate) => request<Task>(`/tasks/${id}`, json('PATCH', payload)),
   deleteTask: (id: number) => request<{ deleted: boolean }>(`/tasks/${id}`, { method: 'DELETE' }),
 
   // Approvals
-  getApprovals: (status?: string) =>
-    request<ApprovalRequest[]>(`/approvals${status ? `?status=${status}` : ''}`),
-  decideApproval: (
-    id: number,
-    payload: { decision: 'approved' | 'rejected' | 'changes_requested'; reviewer_note: string; modified_payload?: Record<string, any> },
-  ) => request<ApprovalRequest>(`/approvals/${id}/decide`, { method: 'POST', body: JSON.stringify(payload) }),
+  getApprovals: () => request<ApprovalRequest[]>('/approvals'),
+  decideApproval: (id: number, payload: ApprovalDecision) =>
+    request<ApprovalRequest>(`/approvals/${id}/decide`, json('POST', payload)),
 
-  // CEO Runs
+  // CEO runs
+  getWorkflows: () => request<Workflow[]>('/workflows'),
   getRuns: () => request<CEORun[]>('/runs'),
   getRun: (id: number) => request<CEORun>(`/runs/${id}`),
-  startRun: (payload: {
-    objective: string;
-    mode: string;
-    workflow_name: string;
-    target_agents?: string[] | null;
-  }) => request<CEORun>('/runs', { method: 'POST', body: JSON.stringify(payload) }),
+  startRun: (payload: RunStart) => request<CEORun>('/runs', json('POST', payload)),
   cancelRun: (id: number) => request<CEORun>(`/runs/${id}/cancel`, { method: 'POST' }),
   retryRunWithFallback: (id: number) => request<CEORun>(`/runs/${id}/retry-fallback`, { method: 'POST' }),
 
-  // Reports & Vault
+  // Reports & vault
   getReports: () => request<ReportsPayload>('/reports'),
-  readVaultFile: (path: string) =>
-    request<{ path: string; content: string }>(`/vault/file?path=${encodeURIComponent(path)}`),
+  readVaultFile: (path: string) => request<VaultFile>(`/vault/file?path=${encodeURIComponent(path)}`),
 };
+
+export type ApiClient = typeof api;

@@ -1,27 +1,28 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, FileCode2, FileText, Search } from 'lucide-react';
-import { api } from '../api/client';
+import { useReports, useVaultFile } from '../api/queries';
 import type { ReportsPayload } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
+import { QueryGate } from '../components/QueryGate';
+
+type ReportTab = 'runs' | 'executions' | 'decisions' | 'approvals' | 'failures' | 'verified' | 'vault';
 
 export const ReportsPage: React.FC = () => {
-  const [data, setData] = useState<ReportsPayload | null>(null);
-  const [tab, setTab] = useState<'runs' | 'executions' | 'decisions' | 'approvals' | 'failures' | 'verified' | 'vault'>('runs');
+  const reportsQuery = useReports();
+  return (
+    <QueryGate query={reportsQuery} what="execution reports">
+      {(data) => <ReportsView data={data} />}
+    </QueryGate>
+  );
+};
+
+const ReportsView: React.FC<{ data: ReportsPayload }> = ({ data }) => {
+  const [tab, setTab] = useState<ReportTab>('runs');
   const [search, setSearch] = useState('');
-  const [vaultContent, setVaultContent] = useState<{ path: string; content: string } | null>(null);
-
-  useEffect(() => {
-    api.getReports().then(setData);
-  }, []);
-
-  const openVaultFile = async (path: string) => {
-    const res = await api.readVaultFile(path);
-    setVaultContent(res);
-  };
-
-  if (!data) {
-    return <div className="text-sm text-[#6F6F6B] p-8">Loading persisted execution reports...</div>;
-  }
+  const [vaultPath, setVaultPath] = useState<string | null>(null);
+  const vaultQuery = useVaultFile(vaultPath);
+  const vaultContent = vaultQuery.data ?? null;
+  const openVaultFile = (path: string) => setVaultPath(path);
 
   const q = search.trim().toLowerCase();
   const verifiedExecs = data.agent_executions.filter((e) => e.verified && e.status === 'completed');
@@ -48,7 +49,7 @@ export const ReportsPage: React.FC = () => {
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-[rgba(10,10,10,0.14)] pb-3 text-xs font-semibold">
-        {[
+        {([
           { id: 'runs', label: `CEO Reports (${data.ceo_runs.length})` },
           { id: 'executions', label: `Agent Executions (${data.agent_executions.length})` },
           { id: 'verified', label: `Verified Actions (${verifiedExecs.length})` },
@@ -56,10 +57,10 @@ export const ReportsPage: React.FC = () => {
           { id: 'decisions', label: `Decisions (${data.decisions.length})` },
           { id: 'approvals', label: `Approval History (${data.approval_history.length})` },
           { id: 'vault', label: `Markdown Vault (${data.vault_files.length})` },
-        ].map((item) => (
+        ] satisfies Array<{ id: ReportTab; label: string }>).map((item) => (
           <button
             key={item.id}
-            onClick={() => setTab(item.id as any)}
+            onClick={() => setTab(item.id)}
             className={`px-3.5 py-1.5 rounded-full border transition ${
               tab === item.id
                 ? 'bg-[#0A0A0A] text-[#F5F3EF] border-[#0A0A0A]'
@@ -236,7 +237,11 @@ export const ReportsPage: React.FC = () => {
             ))}
           </div>
           <div className="lg:col-span-2 bg-[#FAF8F5]/90 border border-[rgba(10,10,10,0.14)] rounded-xl p-5">
-            {!vaultContent ? (
+            {vaultQuery.isError ? (
+              <div role="alert" className="text-xs text-rose-900">
+                Could not open vault/{vaultPath}: {vaultQuery.error.message}
+              </div>
+            ) : !vaultContent ? (
               <div className="text-xs text-[#6F6F6B] flex items-center gap-2">
                 <FileCode2 className="w-4 h-4 text-[#0A0A0A]" /> Select a Markdown file on the left to inspect its contents.
               </div>

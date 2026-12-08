@@ -1,151 +1,122 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   CheckCircle2,
   Cpu,
   FileText,
   GitBranch,
   Play,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Square,
   Wrench,
 } from 'lucide-react';
-import { api } from '../api/client';
-import type { Agent, CEORun } from '../types';
+import { useCancelRun, useRetryRunWithFallback, useRun, useRuns, useStartRun, useWorkflows } from '../api/queries';
+import type { Tab } from '../navigation';
+import type { Agent, CEORun, RunMode } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { useRunStream } from '../runs/useRunStream';
+import { classifyRunFailure } from '../runs/runStream';
 
 interface Props {
   agents: Agent[];
-  runs: CEORun[];
-  onRefresh: () => void;
-  onNavigate: (tab: string) => void;
+  onNavigate: (tab: Tab) => void;
 }
 
-const WORKFLOWS = [
-  { id: 'ceo_session', label: 'Full CEO Session' },
-  { id: 'project_readiness_audit', label: 'Readiness & Coherence Audit' },
-  { id: 'product_engineering_sync', label: 'Product & Engineering Sync' },
-  { id: 'financial_runway_review', label: 'Financial & Runway Review' },
+const RUN_MODES: ReadonlyArray<{ value: RunMode; label: string }> = [
+  { value: 'objective', label: 'Business Objective' },
+  { value: 'question', label: 'Strategic Question' },
+  { value: 'strategic_analysis', label: 'Strategic Analysis' },
+  { value: 'workflow', label: 'Structured Workflow' },
 ];
 
-export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onNavigate }) => {
+const PHASE_LABEL = {
+  idle: 'Stream closed',
+  connecting: 'Connecting…',
+  streaming: 'Live',
+  completed: 'Completed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+} as const;
+
+export const CeoWorkspacePage: React.FC<Props> = ({ agents, onNavigate }) => {
   const [objective, setObjective] = useState('');
-  const [mode, setMode] = useState<'objective' | 'question' | 'strategic_analysis' | 'workflow'>('objective');
-  const [workflowName, setWorkflowName] = useState('ceo_session');
+  const [mode, setMode] = useState<RunMode>('objective');
+  const [workflowChoice, setWorkflowChoice] = useState<string | null>(null);
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
-  const [submitting, setSubmitting] = useState(false);
-  const [retryingFallback, setRetryingFallback] = useState(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
-  const [error, setError] = useState('');
-  const [activeRun, setActiveRun] = useState<CEORun | null>(runs[0] || null);
-  const [liveEvents, setLiveEvents] = useState<Array<{ type: string; timestamp: string; data: any }>>([]);
+  const [activeRunId, setActiveRunId] = useState<number | null>(null);
+  const [streamRunId, setStreamRunId] = useState<number | null>(null);
 
-  useEffect(() => {
-    if (!activeRun && runs.length > 0) {
-      setActiveRun(runs[0]);
-    } else if (activeRun) {
-      const updated = runs.find((r) => r.id === activeRun.id);
-      if (updated) setActiveRun(updated);
-    }
-  }, [runs]);
+  const runsQuery = useRuns();
+  const workflowsQuery = useWorkflows();
+  const runs = runsQuery.data ?? [];
+  const workflows = workflowsQuery.data ?? [];
+  const workflowName = workflowChoice ?? workflows[0]?.key ?? '';
+  const runQuery = useRun(activeRunId);
+  const activeRun: CEORun | null = runQuery.data ?? runs.find((r) => r.id === activeRunId) ?? null;
 
-  const attachStream = (runId: number) => {
-    const es = new EventSource(`/api/runs/${runId}/stream`);
-    const handleEvent = (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(ev.data);
-        setLiveEvents((prev) => [...prev, parsed]);
-        if (parsed.type === 'run_completed' || parsed.type === 'run_failed') {
-          es.close();
-          api.getRun(runId).then((fresh) => {
-            setActiveRun(fresh);
-            onRefresh();
-          });
-        }
-      } catch {
-        // ignore malformed chunk
-      }
-    };
+  const startRun = useStartRun();
+  const cancelRun = useCancelRun();
+  const retryRun = useRetryRunWithFallback();
+  const stream = useRunStream(streamRunId);
+  const liveEvents = stream.state.events;
 
-    [
-      'run_started',
-      'context_loaded',
-      'plan_created',
-      'agent_started',
-      'tool_executed',
-      'agent_verified',
-      'agent_completed',
-      'conflict_resolved',
-      'run_completed',
-      'run_failed',
-    ].forEach((evt) => es.addEventListener(evt, handleEvent));
-
-    es.onerror = () => {
-      es.close();
-      api.getRun(runId).then((fresh) => {
-        setActiveRun(fresh);
-        onRefresh();
-      });
-    };
+  const selectRun = (run: CEORun) => {
+    setActiveRunId(run.id);
+    setStreamRunId(run.status === 'running' ? run.id : null);
   };
+
+  // First load: show the latest session, attaching to its stream if it is still running.
+  useEffect(() => {
+    if (activeRunId === null && runs.length > 0) selectRun(runs[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runs]);
 
   const toggleAgent = (key: string) => {
     setSelectedAgents((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
   };
 
-  const handleStart = async (e: React.FormEvent) => {
+  const handleStart = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!objective.trim()) return;
-    setError('');
-    setSubmitting(true);
-    setLiveEvents([]);
-    try {
-      const created = await api.startRun({
+    if (!objective.trim() || !workflowName) return;
+    startRun.mutate(
+      {
         objective: objective.trim(),
         mode,
         workflow_name: workflowName,
         target_agents: selectedAgents.length > 0 ? selectedAgents : null,
-      });
-      setActiveRun(created);
-      setObjective('');
-      attachStream(created.id);
-    } catch (err: any) {
-      setError(err.message || 'Failed to launch CEO session');
-    } finally {
-      setSubmitting(false);
-    }
+      },
+      {
+        onSuccess: (created) => {
+          setObjective('');
+          selectRun(created);
+        },
+      },
+    );
   };
 
-  const handleCancelRun = async () => {
+  const handleCancelRun = () => {
     if (!activeRun) return;
-    try {
-      const updated = await api.cancelRun(activeRun.id);
-      setActiveRun(updated);
-      setCancelConfirmOpen(false);
-      onRefresh();
-    } catch (err: any) {
-      setError(err.message || 'Unable to cancel run');
-      setCancelConfirmOpen(false);
-    }
+    cancelRun.mutate(activeRun.id, {
+      onSuccess: () => {
+        if (stream.state.runId === activeRun.id) stream.cancel();
+        setCancelConfirmOpen(false);
+      },
+      onError: () => setCancelConfirmOpen(false),
+    });
   };
 
-  const handleRetryFallback = async () => {
+  const handleRetryFallback = () => {
     if (!activeRun) return;
-    setRetryingFallback(true);
-    setLiveEvents([]);
-    try {
-      const rerun = await api.retryRunWithFallback(activeRun.id);
-      setActiveRun(rerun);
-      attachStream(rerun.id);
-    } catch (err: any) {
-      setError(err.message || 'Failed to launch fallback run');
-    } finally {
-      setRetryingFallback(false);
-    }
+    retryRun.mutate(activeRun.id, { onSuccess: (rerun) => selectRun(rerun) });
   };
+
+  const failure = activeRun?.status === 'failed' ? classifyRunFailure(activeRun) : null;
+  const retryingFallback = retryRun.isPending;
+  const submitting = startRun.isPending;
 
   return (
     <div className="space-y-6">
@@ -162,21 +133,27 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={mode}
-              onChange={(e) => setMode(e.target.value as any)}
+              onChange={(e) => setMode(RUN_MODES.find((m) => m.value === e.target.value)?.value ?? mode)}
               className="text-xs border border-[rgba(10,10,10,0.2)] rounded-lg px-2.5 py-1.5 bg-[#F5F3EF] text-[#0A0A0A]"
             >
-              <option value="objective">Business Objective</option>
-              <option value="question">Strategic Question</option>
-              <option value="strategic_analysis">Strategic Analysis</option>
-              <option value="workflow">Structured Workflow</option>
+              {RUN_MODES.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
             </select>
             <select
               value={workflowName}
-              onChange={(e) => setWorkflowName(e.target.value)}
+              onChange={(e) => setWorkflowChoice(e.target.value)}
+              disabled={workflows.length === 0}
+              title={workflows.find((w) => w.key === workflowName)?.description}
               className="text-xs border border-[rgba(10,10,10,0.2)] rounded-lg px-2.5 py-1.5 bg-[#F5F3EF] text-[#0A0A0A]"
             >
-              {WORKFLOWS.map((w) => (
-                <option key={w.id} value={w.id}>
+              {workflows.length === 0 && (
+                <option value="">{workflowsQuery.isError ? 'Workflows unavailable' : 'Loading workflows…'}</option>
+              )}
+              {workflows.map((w) => (
+                <option key={w.key} value={w.key}>
                   {w.label}
                 </option>
               ))}
@@ -219,7 +196,7 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
 
           <button
             type="submit"
-            disabled={submitting || !objective.trim()}
+            disabled={submitting || !objective.trim() || !workflowName}
             className="inline-flex items-center justify-center gap-2 px-5 py-2 rounded-full bg-[#0A0A0A] text-[#F5F3EF] text-xs font-bold uppercase tracking-wider hover:bg-neutral-800 transition disabled:opacity-50"
           >
             <Play className="w-3.5 h-3.5" />
@@ -227,10 +204,9 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
           </button>
         </div>
 
-        {error && (
-          <div className="text-xs text-rose-900 bg-rose-500/10 border border-rose-700/35 rounded-lg p-3 flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{error}</span>
+        {workflowsQuery.isError && (
+          <div role="alert" className="text-xs text-rose-900 bg-rose-500/10 border border-rose-700/35 rounded-lg p-3">
+            Could not load workflows: {workflowsQuery.error.message}
           </div>
         )}
       </form>
@@ -240,10 +216,18 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
         <div className="bg-[#0A0A0A] text-[#F5F3EF] border border-[#0A0A0A] rounded-xl p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <div className="text-xs font-bold uppercase tracking-wider text-[#F5F3EF] flex items-center gap-2">
-              <Cpu className="w-3.5 h-3.5 text-[#F5F3EF] animate-pulse" />
-              Live SSE Execution Stream
+              <Cpu className={`w-3.5 h-3.5 text-[#F5F3EF] ${stream.state.phase === 'streaming' ? 'animate-pulse' : ''}`} />
+              Run #{stream.state.runId} Execution Stream · {PHASE_LABEL[stream.state.phase]}
             </div>
-            {activeRun?.status === 'running' && (
+            {stream.state.phase === 'idle' && activeRun?.status === 'running' && (
+              <button
+                onClick={stream.reconnect}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[#F5F3EF]/30 text-xs hover:bg-[#F5F3EF]/10"
+              >
+                <RefreshCw className="w-3 h-3" /> Reconnect
+              </button>
+            )}
+            {activeRun?.status === 'running' && activeRun.id === stream.state.runId && (
               <button
                 onClick={() => setCancelConfirmOpen(true)}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-600/20 text-rose-200 border border-rose-400/40 text-xs hover:bg-rose-600/35"
@@ -253,8 +237,8 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
             )}
           </div>
           <div className="space-y-1 max-h-48 overflow-y-auto font-mono text-[11px]">
-            {liveEvents.map((ev, i) => (
-              <div key={i} className="flex items-start gap-2.5 text-[#F5F3EF]/85">
+            {liveEvents.map((ev) => (
+              <div key={`${ev.type}-${ev.timestamp}`} className="flex items-start gap-2.5 text-[#F5F3EF]/85">
                 <span className="text-[#F5F3EF]/50 shrink-0">{new Date(ev.timestamp).toLocaleTimeString()}</span>
                 <span className="text-emerald-300 shrink-0">[{ev.type}]</span>
                 <span className="text-[#F5F3EF]/90 break-all">{JSON.stringify(ev.data)}</span>
@@ -278,7 +262,7 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
               {runs.map((r) => (
                 <button
                   key={r.id}
-                  onClick={() => setActiveRun(r)}
+                  onClick={() => selectRun(r)}
                   className={`w-full text-left p-3 rounded-lg border text-xs transition ${
                     activeRun?.id === r.id
                       ? 'border-[#0A0A0A] bg-[#EAE7E1]'
@@ -308,39 +292,39 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
           ) : (
             <>
               {/* Provider Error Banner (No Silent Fallback!) */}
-              {activeRun.status === 'failed' && (
-                <div className="bg-rose-500/10 border border-rose-700/35 rounded-xl p-5 space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="w-5 h-5 text-rose-800 mt-0.5 shrink-0" />
-                      <div>
-                        <div className="text-sm font-bold text-rose-950">
-                          External AI Provider Execution Failed ({activeRun.provider_used})
-                        </div>
-                        <p className="text-xs text-rose-900 mt-1 font-mono break-all">
-                          {activeRun.error_message}
-                        </p>
+              {failure && (
+                <div role="alert" className="bg-rose-500/10 border border-rose-700/35 rounded-xl p-5 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-rose-800 mt-0.5 shrink-0" />
+                    <div>
+                      <div className="text-sm font-bold text-rose-950">
+                        {failure.kind === 'provider'
+                          ? `AI provider error (${activeRun.provider_used} · ${failure.errorType.replace(/_/g, ' ')})`
+                          : 'CEO session failed'}
                       </div>
+                      <p className="text-xs text-rose-900 mt-1 font-mono break-all">{failure.message}</p>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                    <button
-                      onClick={() => onNavigate('settings')}
-                      className="px-3.5 py-1.5 rounded-full border border-rose-800/40 text-xs font-bold text-rose-950 hover:bg-rose-500/20"
-                    >
-                      Inspect AI Provider Settings
-                    </button>
-                    {activeRun.fallback_available && (
+                  {failure.kind === 'provider' && (
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
                       <button
-                        onClick={handleRetryFallback}
-                        disabled={retryingFallback}
-                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#0A0A0A] text-xs font-bold text-[#F5F3EF] hover:bg-neutral-800 disabled:opacity-50"
+                        onClick={() => onNavigate('settings')}
+                        className="px-3.5 py-1.5 rounded-full border border-rose-800/40 text-xs font-bold text-rose-950 hover:bg-rose-500/20"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        {retryingFallback ? 'Running Fallback...' : 'Re-run Explicitly with Local Fallback Engine'}
+                        Inspect AI Provider Settings
                       </button>
-                    )}
-                  </div>
+                      {activeRun.fallback_available && (
+                        <button
+                          onClick={handleRetryFallback}
+                          disabled={retryingFallback}
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#0A0A0A] text-xs font-bold text-[#F5F3EF] hover:bg-neutral-800 disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {retryingFallback ? 'Starting local engine...' : 'Retry with local engine'}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -556,6 +540,7 @@ export const CeoWorkspacePage: React.FC<Props> = ({ agents, runs, onRefresh, onN
         description="This stops subsequent specialist delegations for the active session. Already completed steps remain recorded."
         confirmLabel="Cancel Workflow"
         tone="warning"
+        busy={cancelRun.isPending}
         onConfirm={handleCancelRun}
         onCancel={() => setCancelConfirmOpen(false)}
       />
