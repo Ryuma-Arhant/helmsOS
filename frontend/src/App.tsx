@@ -210,7 +210,7 @@ const Dashboard: React.FC<{ tab: Tab; onNavigate: (tab: Tab) => void; onLeave: (
         <main className="flex-1 p-4 lg:p-8 max-w-7xl w-full mx-auto min-w-0">
           <QueryGate query={dashboardQuery} what="the HelmOS workspace">
             {(data) =>
-              data.workspace.is_configured ? (
+              data.workspace.is_configured || tab === 'settings' ? (
                 <TabContent tab={tab} dashboard={data} onNavigate={onNavigate} />
               ) : (
                 <OnboardingPage key={data.workspace.id} workspace={data.workspace} onDone={() => onNavigate('overview')} />
