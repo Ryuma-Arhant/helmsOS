@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Generator
+
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
@@ -19,6 +22,7 @@ def _make_engine(database_url: str):
     return eng
 
 
+logger = logging.getLogger(__name__)
 engine = _make_engine(settings.database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
@@ -43,6 +47,8 @@ def _ensure_sqlite_columns() -> None:
         ("agent_definitions", "preferred_model", "VARCHAR(120) NOT NULL DEFAULT ''"),
         ("ceo_runs", "execution_mode", "VARCHAR(32) NOT NULL DEFAULT 'local_fallback'"),
         ("ceo_runs", "fallback_available", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("provider_configs", "region", "VARCHAR(40) NOT NULL DEFAULT ''"),
+        ("workspaces", "execution_settings_json", "JSON NOT NULL DEFAULT '{}'"),
     ]
     with engine.begin() as conn:
         for table, col, ddl in migrations:
@@ -50,6 +56,12 @@ def _ensure_sqlite_columns() -> None:
             existing = {r[1] for r in rows}
             if existing and col not in existing:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+    # Task codes are unique per workspace. Older databases may already hold duplicates; leave those alone.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_workspace_code ON tasks (workspace_id, code)"))
+    except IntegrityError:
+        logger.warning("tasks has duplicate (workspace_id, code) rows; unique task-code index not created.")
 
 
 def init_db() -> None:

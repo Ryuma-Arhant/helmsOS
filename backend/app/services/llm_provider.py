@@ -1,14 +1,18 @@
+"""Vendor layer: provider catalog, credentials, and one JSON-completion transport per LLM vendor."""
+
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
+import anthropic
 import httpx
+import httpx2
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -16,30 +20,51 @@ from app.core.security import decrypt_secret, mask_secret
 from app.db.models import ProviderConfig, Workspace
 
 
+LOCAL_ENGINE = "local-rule-engine"
+LOCAL_ENGINE_MODEL = "deterministic-company-engine-v1"
+
+# The only models HelmOS may call on Bedrock. Anything else is a configuration error.
+BEDROCK_ALLOWED_MODELS: tuple[str, ...] = ("anthropic.claude-haiku-5-5",)
+
+REQUEST_TIMEOUT_SECONDS = 90.0
+ANTHROPIC_MAX_TOKENS = 16000
+JSON_INSTRUCTION = "\n\nRespond ONLY with valid JSON."
+
 PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
-    "gemini": {
-        "display_name": "Google Gemini",
-        "description": "Google Gemini models via google-genai SDK with structured JSON output.",
-        "models": ["gemini-2.5-flash", "gemini-2.0-flash"],
-        "default_model": settings.default_gemini_model,
+    "bedrock": {
+        "display_name": "AWS Bedrock (Haiku-class)",
+        "description": "Claude Haiku on AWS Bedrock via the Anthropic SDK. Only Haiku-class models are allowed.",
+        "models": list(BEDROCK_ALLOWED_MODELS),
+        "allowed_models": list(BEDROCK_ALLOWED_MODELS),
+        "default_model": settings.default_bedrock_model,
+    },
+    "anthropic": {
+        "display_name": "Anthropic Claude",
+        "description": "Anthropic Claude models via the Anthropic SDK with JSON normalization.",
+        "models": ["claude-haiku-5-5"],
+        "allowed_models": [],
+        "default_model": settings.default_anthropic_model,
     },
     "openai": {
         "display_name": "OpenAI",
         "description": "OpenAI GPT / reasoning models or OpenAI-compatible custom endpoints.",
         "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o4-mini"],
+        "allowed_models": [],
         "default_model": settings.default_openai_model,
     },
-    "anthropic": {
-        "display_name": "Anthropic Claude",
-        "description": "Anthropic Claude models via Messages API with JSON normalization.",
-        "models": ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-7-sonnet-20250219"],
-        "default_model": settings.default_anthropic_model,
+    "gemini": {
+        "display_name": "Google Gemini",
+        "description": "Google Gemini models via google-genai SDK with structured JSON output.",
+        "models": ["gemini-2.5-flash", "gemini-2.0-flash"],
+        "allowed_models": [],
+        "default_model": settings.default_gemini_model,
     },
-    "local-rule-engine": {
+    LOCAL_ENGINE: {
         "display_name": "Local Rule Engine (Fallback)",
         "description": "Deterministic offline analysis engine grounded in workspace database state and tools. No external LLM calls.",
-        "models": ["deterministic-company-engine-v1"],
-        "default_model": "deterministic-company-engine-v1",
+        "models": [LOCAL_ENGINE_MODEL],
+        "allowed_models": [],
+        "default_model": LOCAL_ENGINE_MODEL,
     },
 }
 
@@ -91,28 +116,74 @@ class ProviderServiceUnavailableError(ProviderError):
         super().__init__(message, provider, "service_unavailable_error")
 
 
-@dataclass
-class ResolvedProvider:
-    provider: str
-    model: str
-    api_key: str
-    base_url: str
-    credential_source: str  # database | environment | none
-    execution_mode: str     # external_ai | local_fallback
-
-
-@dataclass
-class LLMResult:
-    data: dict[str, Any]
-    provider: str
-    model: str
-    execution_mode: str
-    latency_ms: int
+@dataclass(frozen=True)
+class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
 
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(self.input_tokens + other.input_tokens, self.output_tokens + other.output_tokens)
+
+
+@dataclass(frozen=True)
+class Completion:
+    data: dict[str, Any]
+    usage: Usage
+    stop_reason: str = ""
+
+
+Transport = Callable[[str, str], Awaitable[Completion]]
+
+
+def model_rejection(provider_key: str, model: str) -> str:
+    """Why `model` may not run on `provider_key`, or "" when it may."""
+    if provider_key == "bedrock" and model not in BEDROCK_ALLOWED_MODELS:
+        return (
+            f"Only Haiku-class models are allowed on Bedrock: '{model}' is not permitted. "
+            f"Allowed: {', '.join(BEDROCK_ALLOWED_MODELS)}."
+        )
+    return ""
+
+
+@dataclass(frozen=True)
+class ProviderSettings:
+    """Resolved configuration for one vendor: what a transport needs to make a call."""
+
+    key: str
+    model: str
+    api_key: str
+    base_url: str
+    region: str
+    credential_source: str  # database | environment | none
+
+    def configuration_error(self) -> ProviderConfigError | None:
+        if self.key not in PROVIDER_CATALOG or self.key == LOCAL_ENGINE:
+            return ProviderConfigError(f"Provider '{self.key}' is not an LLM vendor.", self.key)
+        if not self.model:
+            return ProviderConfigError(f"No model selected for provider '{self.key}'.", self.key)
+        rejection = model_rejection(self.key, self.model)
+        if rejection:
+            return ProviderConfigError(rejection, self.key)
+        if self.key == "bedrock" and not self.api_key:
+            return ProviderConfigError(
+                "AWS Bedrock is selected but no Bedrock API key is configured. "
+                "Set AWS_BEARER_TOKEN_BEDROCK in backend/.env or add the key in Settings -> AI Providers.",
+                self.key,
+            )
+        if self.key == "bedrock" and not self.region:
+            return ProviderConfigError("AWS Bedrock needs a region (AWS_REGION or Settings -> AI Providers).", self.key)
+        if not self.api_key and not (self.key == "openai" and self.base_url):
+            return ProviderConfigError(
+                f"Provider '{self.key}' is selected, but no API key is configured. "
+                f"Add credentials in Settings -> AI Providers or backend/.env.",
+                self.key,
+            )
+        return None
+
 
 def _env_key_for(provider_key: str) -> str:
+    if provider_key == "bedrock":
+        return (settings.bedrock_api_key or os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "")).strip()
     if provider_key == "gemini":
         return (settings.gemini_api_key or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")).strip()
     if provider_key == "openai":
@@ -122,134 +193,76 @@ def _env_key_for(provider_key: str) -> str:
     return ""
 
 
-def _default_model_for(provider_key: str) -> str:
-    if provider_key == "gemini":
-        return settings.default_gemini_model
-    if provider_key == "openai":
-        return settings.default_openai_model
-    if provider_key == "anthropic":
-        return settings.default_anthropic_model
-    return "deterministic-company-engine-v1"
+def active_provider_key(workspace: Workspace) -> str:
+    return workspace.ai_provider if workspace.ai_provider in PROVIDER_CATALOG else settings.default_ai_provider
 
 
-def get_provider_credentials(db: Session | None, workspace: Workspace, provider_key: str) -> tuple[str, str, str, str]:
-    """Returns (api_key, model, base_url, credential_source) for a specific provider."""
-    cfg: ProviderConfig | None = None
-    if db is not None:
-        cfg = (
-            db.query(ProviderConfig)
-            .filter(ProviderConfig.workspace_id == workspace.id, ProviderConfig.provider_key == provider_key)
-            .first()
-        )
+def _provider_config(db: Session, workspace_id: int, provider_key: str) -> ProviderConfig | None:
+    return (
+        db.query(ProviderConfig)
+        .filter(ProviderConfig.workspace_id == workspace_id, ProviderConfig.provider_key == provider_key)
+        .first()
+    )
 
+
+def resolve_provider_settings(
+    db: Session,
+    workspace: Workspace,
+    provider_key: str = "",
+    model_override: str = "",
+) -> ProviderSettings:
+    key = (provider_key or active_provider_key(workspace)).lower().strip()
+    if key == LOCAL_ENGINE:
+        return ProviderSettings(LOCAL_ENGINE, LOCAL_ENGINE_MODEL, "", "", "", "none")
+
+    cfg = _provider_config(db, workspace.id, key)
+    is_workspace_provider = workspace.ai_provider == key
     db_key = decrypt_secret(cfg.encrypted_api_key) if cfg and cfg.encrypted_api_key else ""
-    legacy_key = ""
-    if not db_key and workspace.ai_api_key and workspace.ai_provider == provider_key:
-        legacy_key = decrypt_secret(workspace.ai_api_key)
-
-    env_key = _env_key_for(provider_key)
-    if db_key:
-        api_key, source = db_key, "database"
-    elif legacy_key:
-        api_key, source = legacy_key, "database"
+    legacy_key = decrypt_secret(workspace.ai_api_key) if not db_key and is_workspace_provider and workspace.ai_api_key else ""
+    env_key = _env_key_for(key)
+    if db_key or legacy_key:
+        api_key, source = db_key or legacy_key, "database"
     elif env_key:
         api_key, source = env_key, "environment"
     else:
         api_key, source = "", "none"
 
+    default_model = PROVIDER_CATALOG[key]["default_model"] if key in PROVIDER_CATALOG else ""
     model = (
-        (cfg.model if cfg and cfg.model else "")
-        or (workspace.ai_model if workspace.ai_provider == provider_key and workspace.ai_model else "")
-        or _default_model_for(provider_key)
+        model_override
+        or (cfg.model if cfg and cfg.model else "")
+        or (workspace.ai_model if is_workspace_provider and workspace.ai_model else "")
+        or default_model
     )
     base_url = (
         (cfg.base_url if cfg and cfg.base_url else "")
-        or (workspace.ai_base_url if workspace.ai_provider == provider_key and workspace.ai_base_url else "")
-        or (settings.openai_base_url if provider_key == "openai" else "")
+        or (workspace.ai_base_url if is_workspace_provider and workspace.ai_base_url else "")
+        or (settings.openai_base_url if key == "openai" else "")
     )
-    return api_key, model, base_url, source
-
-
-def resolve_provider(
-    workspace: Workspace,
-    db: Session | None = None,
-    override_provider: str = "",
-    override_model: str = "",
-) -> ResolvedProvider:
-    """
-    Resolves active provider & credentials.
-    If an explicit external provider is selected (gemini/openai/anthropic) without credentials,
-    returns it with credential_source='none' so callers raise ProviderConfigError rather than silently falling back.
-    """
-    pref = (override_provider or workspace.ai_provider or settings.default_ai_provider or "auto").lower().strip()
-
-    if pref == "local-rule-engine":
-        return ResolvedProvider(
-            provider="local-rule-engine",
-            model="deterministic-company-engine-v1",
-            api_key="",
-            base_url="",
-            credential_source="none",
-            execution_mode="local_fallback",
-        )
-
-    if pref in ("gemini", "openai", "anthropic"):
-        api_key, model, base_url, source = get_provider_credentials(db, workspace, pref)
-        return ResolvedProvider(
-            provider=pref,
-            model=override_model or model,
-            api_key=api_key,
-            base_url=base_url,
-            credential_source=source,
-            execution_mode="external_ai",
-        )
-
-    # Auto mode: choose first configured external provider, otherwise transparent local-rule-engine
-    for candidate in ("gemini", "openai", "anthropic"):
-        api_key, model, base_url, source = get_provider_credentials(db, workspace, candidate)
-        if api_key or (candidate == "openai" and base_url):
-            return ResolvedProvider(
-                provider=candidate,
-                model=override_model or model,
-                api_key=api_key,
-                base_url=base_url,
-                credential_source=source,
-                execution_mode="external_ai",
-            )
-
-    return ResolvedProvider(
-        provider="local-rule-engine",
-        model="deterministic-company-engine-v1",
-        api_key="",
-        base_url="",
-        credential_source="none",
-        execution_mode="local_fallback",
-    )
+    region = ((cfg.region if cfg else "") or settings.aws_region) if key == "bedrock" else ""
+    return ProviderSettings(key, model, api_key, base_url, region, source)
 
 
 def list_provider_statuses(db: Session, workspace: Workspace) -> list[dict[str, Any]]:
-    resolved = resolve_provider(workspace, db=db)
+    active = active_provider_key(workspace)
     out: list[dict[str, Any]] = []
     for key, meta in PROVIDER_CATALOG.items():
-        cfg = (
-            db.query(ProviderConfig)
-            .filter(ProviderConfig.workspace_id == workspace.id, ProviderConfig.provider_key == key)
-            .first()
-        )
-        api_key, model, base_url, source = get_provider_credentials(db, workspace, key)
-        has_creds = True if key == "local-rule-engine" else bool(api_key or (key == "openai" and base_url))
-        is_active = (workspace.ai_provider == key) or (workspace.ai_provider == "auto" and resolved.provider == key)
+        cfg = _provider_config(db, workspace.id, key)
+        resolved = resolve_provider_settings(db, workspace, key)
+        has_creds = key == LOCAL_ENGINE or bool(resolved.api_key or (key == "openai" and resolved.base_url))
         out.append({
             "provider_key": key,
             "display_name": meta["display_name"],
             "description": meta["description"],
             "supported_models": meta["models"],
-            "active_model": model,
-            "base_url": base_url,
+            "allowed_models": meta["allowed_models"],
+            "active_model": resolved.model,
+            "base_url": resolved.base_url,
+            "region": resolved.region or None,
             "has_credentials": has_creds,
-            "credential_source": source,
-            "masked_api_key": mask_secret(api_key) if api_key else "",
-            "is_active": is_active,
+            "credential_source": resolved.credential_source,
+            "masked_api_key": mask_secret(resolved.api_key) if resolved.api_key else "",
+            "is_active": key == active,
             "is_enabled": cfg.is_enabled if cfg else True,
             "last_tested_at": cfg.last_tested_at if cfg else None,
             "last_test_ok": cfg.last_test_ok if cfg else None,
@@ -277,7 +290,8 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _classify_exception(provider: str, exc: Exception) -> ProviderError:
+def classify_exception(provider: str, exc: Exception) -> ProviderError:
+    """Maps errors from the OpenAI and Gemini SDKs, which raise untyped failures, onto ProviderError."""
     if isinstance(exc, ProviderError):
         return exc
 
@@ -303,275 +317,132 @@ def _classify_exception(provider: str, exc: Exception) -> ProviderError:
     if "503" in low or "unavailable" in low or "overloaded" in low or "502" in low or "504" in low:
         return ProviderServiceUnavailableError(f"{provider} service temporarily unavailable: {msg}", provider)
 
-    if isinstance(exc, json.JSONDecodeError) or "json" in low:
+    if isinstance(exc, (json.JSONDecodeError, ValueError)) or "json" in low:
         return ProviderResponseError(f"{provider} returned non-JSON or malformed response: {msg}", provider)
 
     return ProviderError(f"{provider} API error: {msg}", provider, "api_error")
 
 
-class ModularLLMClient:
-    """Provider-agnostic structured JSON completion client with explicit error typing and zero silent masking."""
-
-    async def complete_json(
-        self,
-        workspace: Workspace,
-        system_prompt: str,
-        user_prompt: str,
-        db: Session | None = None,
-        override_provider: str = "",
-        override_model: str = "",
-        max_retries: int | None = None,
-    ) -> LLMResult | None:
-        resolved = resolve_provider(workspace, db=db, override_provider=override_provider, override_model=override_model)
-        if resolved.provider == "local-rule-engine":
-            return None
-
-        if not resolved.api_key and not (resolved.provider == "openai" and resolved.base_url):
-            raise ProviderConfigError(
-                f"Provider '{resolved.provider}' is selected, but no API key is configured. "
-                f"Add credentials in Settings -> AI Providers or backend/.env.",
-                resolved.provider,
-            )
-
-        if not resolved.model:
-            raise ProviderModelError(f"No model selected for provider '{resolved.provider}'.", resolved.provider)
-
-        retries = max(1, max_retries if max_retries is not None else settings.max_retries_per_agent)
-        last_err: ProviderError | None = None
-
-        for attempt in range(retries):
-            t0 = time.perf_counter()
-            try:
-                if resolved.provider == "openai":
-                    res = await self._call_openai(resolved.model, resolved.api_key or "local", resolved.base_url, system_prompt, user_prompt)
-                elif resolved.provider == "gemini":
-                    res = await self._call_gemini(resolved.model, resolved.api_key, system_prompt, user_prompt)
-                elif resolved.provider == "anthropic":
-                    res = await self._call_anthropic(resolved.model, resolved.api_key, system_prompt, user_prompt)
-                else:
-                    raise ProviderConfigError(f"Unsupported provider '{resolved.provider}'.", resolved.provider)
-                res.latency_ms = int((time.perf_counter() - t0) * 1000)
-                return res
-            except Exception as exc:
-                last_err = _classify_exception(resolved.provider, exc)
-                # Do not retry permanent configuration, auth, or invalid model errors
-                if isinstance(last_err, (ProviderConfigError, ProviderAuthError, ProviderModelError)):
-                    raise last_err
-                if attempt + 1 < retries:
-                    await asyncio.sleep(0.9 * (attempt + 1))
-
-        assert last_err is not None
-        raise last_err
-
-    async def _call_openai(
-        self,
-        model: str,
-        api_key: str,
-        base_url: str,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> LLMResult:
-        from openai import AsyncOpenAI
-
-        kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 35.0, "max_retries": 0}
-        if base_url:
-            kwargs["base_url"] = base_url
-        client = AsyncOpenAI(**kwargs)
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt + "\n\nRespond ONLY with valid JSON."},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.2,
-        )
-        content = resp.choices[0].message.content or "{}"
-        usage = resp.usage
-        return LLMResult(
-            data=_extract_json_block(content),
-            provider="openai",
-            model=model,
-            execution_mode="external_ai",
-            latency_ms=0,
-            input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-        )
-
-    async def _call_gemini(
-        self,
-        model: str,
-        api_key: str,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> LLMResult:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=api_key)
-        resp = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model=model,
-                contents=f"{system_prompt}\n\n{user_prompt}\n\nRespond ONLY with valid JSON.",
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            ),
-            timeout=35.0,
-        )
-        content = resp.text or "{}"
-        meta = getattr(resp, "usage_metadata", None)
-        return LLMResult(
-            data=_extract_json_block(content),
-            provider="gemini",
-            model=model,
-            execution_mode="external_ai",
-            latency_ms=0,
-            input_tokens=int(getattr(meta, "prompt_token_count", 0) or 0),
-            output_tokens=int(getattr(meta, "candidates_token_count", 0) or 0),
-        )
-
-    async def _call_anthropic(
-        self,
-        model: str,
-        api_key: str,
-        system_prompt: str,
-        user_prompt: str,
-    ) -> LLMResult:
-        async with httpx.AsyncClient(timeout=35.0) as client:
-            resp = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "max_tokens": 2500,
-                    "temperature": 0.2,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": user_prompt + "\n\nRespond ONLY with valid JSON."}],
-                },
-            )
-            if resp.status_code in (401, 403):
-                raise ProviderAuthError(f"anthropic authentication failed ({resp.status_code}).", "anthropic")
-            if resp.status_code == 429:
-                raise ProviderRateLimitError("anthropic rate limit exceeded (429).", "anthropic")
-            if resp.status_code in (400, 404):
-                err_msg = resp.text[:200]
-                if "model" in err_msg.lower():
-                    raise ProviderModelError(f"anthropic rejected model '{model}': {err_msg}", "anthropic")
-            resp.raise_for_status()
-            body = resp.json()
-            text = "".join(block.get("text", "") for block in body.get("content", []) if block.get("type") == "text")
-            usage = body.get("usage", {})
-            return LLMResult(
-                data=_extract_json_block(text),
-                provider="anthropic",
-                model=model,
-                execution_mode="external_ai",
-                latency_ms=0,
-                input_tokens=int(usage.get("input_tokens", 0) or 0),
-                output_tokens=int(usage.get("output_tokens", 0) or 0),
-            )
+def _classify_anthropic_error(provider: str, model: str, exc: anthropic.APIError) -> ProviderError:
+    """Maps the Anthropic SDK's typed exceptions (direct API and Bedrock) onto ProviderError, most specific first."""
+    detail = getattr(exc, "message", "") or str(exc)
+    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return ProviderAuthError(f"{provider} authentication failed ({exc.status_code}): verify the API key and model access. {detail}", provider)
+    if isinstance(exc, anthropic.NotFoundError):
+        return ProviderModelError(f"{provider} rejected model '{model}': {detail}", provider)
+    if isinstance(exc, anthropic.RateLimitError):
+        return ProviderRateLimitError(f"{provider} rate limit or quota exceeded: {detail}", provider)
+    if isinstance(exc, anthropic.APITimeoutError):
+        return ProviderTimeoutError(f"{provider} request timed out.", provider)
+    if isinstance(exc, anthropic.APIConnectionError):
+        return ProviderNetworkError(f"{provider} network connection error: {detail}", provider)
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code >= 500:
+            return ProviderServiceUnavailableError(f"{provider} service temporarily unavailable ({exc.status_code}): {detail}", provider)
+        if "model" in detail.lower():
+            return ProviderModelError(f"{provider} rejected model '{model}': {detail}", provider)
+        return ProviderError(f"{provider} API error ({exc.status_code}): {detail}", provider, "api_error")
+    return ProviderError(f"{provider} API error: {detail}", provider, "api_error")
 
 
-async def test_provider_connection(
-    workspace: Workspace,
-    db: Session | None = None,
-    provider_key: str | None = None,
-) -> dict[str, Any]:
-    target = (provider_key or "").lower().strip()
-    if not target:
-        resolved = resolve_provider(workspace, db=db)
-        target = resolved.provider
-        model = resolved.model
-    else:
-        _, model, _, _ = get_provider_credentials(db, workspace, target)
-
-    now = datetime.now(timezone.utc)
-    if target == "local-rule-engine":
-        result = {
-            "ok": True,
-            "provider": "local-rule-engine",
-            "model": "deterministic-company-engine-v1",
-            "latency_ms": 1,
-            "message": "Deterministic local rule engine is ready (offline fallback mode; no external AI API calls).",
-            "error_type": "",
-            "tested_at": now,
-        }
-        _persist_provider_test(db, workspace.id, target, True, "", now)
-        return result
-
-    client = ModularLLMClient()
-    t0 = time.perf_counter()
+async def _anthropic_messages(client: Any, provider: str, model: str, system_prompt: str, user_prompt: str) -> Completion:
     try:
-        res = await client.complete_json(
-            workspace,
-            "You are a connectivity verification responder.",
-            'Respond with {"status": "ok"}',
-            db=db,
-            override_provider=target,
-            override_model=model,
-            max_retries=1,
+        resp = await client.messages.create(
+            model=model,
+            max_tokens=ANTHROPIC_MAX_TOKENS,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt + JSON_INSTRUCTION}],
+            output_config={"effort": "low"},
         )
-        latency = res.latency_ms if res else int((time.perf_counter() - t0) * 1000)
-        _persist_provider_test(db, workspace.id, target, True, "", now)
-        return {
-            "ok": True,
-            "provider": target,
-            "model": res.model if res else model,
-            "latency_ms": latency,
-            "message": f"Verified live connectivity with {PROVIDER_CATALOG[target]['display_name']} ({model}) in {latency}ms.",
-            "error_type": "",
-            "tested_at": now,
-        }
-    except ProviderError as exc:
-        latency = int((time.perf_counter() - t0) * 1000)
-        _persist_provider_test(db, workspace.id, target, False, str(exc), now)
-        return {
-            "ok": False,
-            "provider": target,
-            "model": model,
-            "latency_ms": latency,
-            "message": str(exc),
-            "error_type": exc.error_type,
-            "tested_at": now,
-        }
-    except Exception as exc:
-        latency = int((time.perf_counter() - t0) * 1000)
-        classified = _classify_exception(target, exc)
-        _persist_provider_test(db, workspace.id, target, False, str(classified), now)
-        return {
-            "ok": False,
-            "provider": target,
-            "model": model,
-            "latency_ms": latency,
-            "message": str(classified),
-            "error_type": classified.error_type,
-            "tested_at": now,
-        }
+    except anthropic.APIError as exc:
+        raise _classify_anthropic_error(provider, model, exc) from exc
+
+    if resp.stop_reason == "refusal":
+        raise ProviderResponseError(f"{provider} model '{model}' refused the request.", provider)
+    if resp.stop_reason == "max_tokens":
+        raise ProviderResponseError(f"{provider} model '{model}' hit max_tokens before finishing its JSON answer.", provider)
+    text = "".join(block.text for block in resp.content if block.type == "text")
+    try:
+        data = _extract_json_block(text)
+    except ValueError as exc:
+        raise ProviderResponseError(f"{provider} returned non-JSON or malformed response: {exc}", provider) from exc
+    usage = Usage(int(resp.usage.input_tokens or 0), int(resp.usage.output_tokens or 0))
+    return Completion(data=data, usage=usage, stop_reason=str(resp.stop_reason or ""))
 
 
-def _persist_provider_test(
-    db: Session | None,
-    workspace_id: int,
-    provider_key: str,
-    ok: bool,
-    error_msg: str,
-    tested_at: datetime,
-) -> None:
-    if db is None:
-        return
-    cfg = (
-        db.query(ProviderConfig)
-        .filter(ProviderConfig.workspace_id == workspace_id, ProviderConfig.provider_key == provider_key)
-        .first()
+async def _call_openai(model: str, api_key: str, base_url: str, system_prompt: str, user_prompt: str) -> Completion:
+    from openai import AsyncOpenAI
+
+    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 35.0, "max_retries": 0}
+    if base_url:
+        kwargs["base_url"] = base_url
+    client = AsyncOpenAI(**kwargs)
+    resp = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt + JSON_INSTRUCTION},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.2,
     )
-    if cfg:
-        cfg.last_tested_at = tested_at
-        cfg.last_test_ok = ok
-        cfg.last_error = error_msg[:500]
-        db.commit()
+    content = resp.choices[0].message.content or "{}"
+    usage = resp.usage
+    return Completion(
+        data=_extract_json_block(content),
+        usage=Usage(int(getattr(usage, "prompt_tokens", 0) or 0), int(getattr(usage, "completion_tokens", 0) or 0)),
+        stop_reason=str(resp.choices[0].finish_reason or ""),
+    )
+
+
+async def _call_gemini(model: str, api_key: str, system_prompt: str, user_prompt: str) -> Completion:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    resp = await asyncio.wait_for(
+        client.aio.models.generate_content(
+            model=model,
+            contents=f"{system_prompt}\n\n{user_prompt}{JSON_INSTRUCTION}",
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+            ),
+        ),
+        timeout=35.0,
+    )
+    content = resp.text or "{}"
+    meta = getattr(resp, "usage_metadata", None)
+    return Completion(
+        data=_extract_json_block(content),
+        usage=Usage(int(getattr(meta, "prompt_token_count", 0) or 0), int(getattr(meta, "candidates_token_count", 0) or 0)),
+    )
+
+
+def build_transport(cfg: ProviderSettings, http_client: httpx2.AsyncClient | None = None) -> Transport:
+    """Builds the vendor's SDK client once; the returned transport reuses it for every call.
+
+    `http_client` lets tests drive the Anthropic-family SDKs against a mock transport.
+    """
+    if cfg.key == "bedrock":
+        client = anthropic.AsyncAnthropicBedrockMantle(
+            api_key=cfg.api_key,
+            aws_region=cfg.region,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            max_retries=0,
+            http_client=http_client,
+        )
+        return partial(_anthropic_messages, client, "bedrock", cfg.model)
+    if cfg.key == "anthropic":
+        client = anthropic.AsyncAnthropic(
+            api_key=cfg.api_key,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            max_retries=0,
+            http_client=http_client,
+        )
+        return partial(_anthropic_messages, client, "anthropic", cfg.model)
+    if cfg.key == "openai":
+        return partial(_call_openai, cfg.model, cfg.api_key or "local", cfg.base_url)
+    if cfg.key == "gemini":
+        return partial(_call_gemini, cfg.model, cfg.api_key)
+    raise ProviderConfigError(f"Unsupported provider '{cfg.key}'.", cfg.key)

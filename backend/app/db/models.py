@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
@@ -16,7 +16,7 @@ class Workspace(Base):
     __tablename__ = "workspaces"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     mission: Mapped[str] = mapped_column(Text, default="", nullable=False)
     vision: Mapped[str] = mapped_column(Text, default="", nullable=False)
     industry: Mapped[str] = mapped_column(String(120), default="", nullable=False)
@@ -25,11 +25,11 @@ class Workspace(Base):
     current_objective: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
     # Financials
-    budget_total: Mapped[float] = mapped_column(Float, default=250000.0, nullable=False)
-    budget_spent: Mapped[float] = mapped_column(Float, default=45000.0, nullable=False)
-    monthly_burn: Mapped[float] = mapped_column(Float, default=15000.0, nullable=False)
-    cash_on_hand: Mapped[float] = mapped_column(Float, default=205000.0, nullable=False)
-    next_payroll_date: Mapped[str] = mapped_column(String(32), default="2026-12-15", nullable=False)
+    budget_total: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    budget_spent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    monthly_burn: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cash_on_hand: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    next_payroll_date: Mapped[str] = mapped_column(String(32), default="", nullable=False)
 
     # Structured Company Memory
     team_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
@@ -42,9 +42,11 @@ class Workspace(Base):
     local_repo_path: Mapped[str] = mapped_column(Text, default="", nullable=False)
     remote_repo_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
     connectors_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # Founder overrides of the execution guardrails (PATCH /settings/execution); applied to settings at startup.
+    execution_settings_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
 
     # AI Provider Config
-    ai_provider: Mapped[str] = mapped_column(String(40), default="auto", nullable=False)
+    ai_provider: Mapped[str] = mapped_column(String(40), default="", nullable=False)  # "" = settings.default_ai_provider
     ai_model: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     ai_base_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
     ai_api_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -67,10 +69,11 @@ class ProviderConfig(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
-    provider_key: Mapped[str] = mapped_column(String(40), nullable=False)  # gemini | openai | anthropic | local-rule-engine
+    provider_key: Mapped[str] = mapped_column(String(40), nullable=False)  # bedrock | anthropic | openai | gemini | local-rule-engine
     encrypted_api_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     model: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     base_url: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    region: Mapped[str] = mapped_column(String(40), default="", nullable=False)  # bedrock only; "" = settings.aws_region
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_test_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -118,6 +121,7 @@ class AgentDefinition(Base):
 
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = (Index("uq_tasks_workspace_code", "workspace_id", "code", unique=True),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)

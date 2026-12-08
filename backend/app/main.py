@@ -11,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router as api_router
 from app.core.config import BASE_DIR, settings
 from app.db.database import SessionLocal, init_db
-from app.services.seed import ensure_default_workspace
+from app.services.runs import reconcile_interrupted_runs
+from app.services.seed import apply_execution_settings, ensure_default_workspace
 from app.services.tools import sync_company_state_markdown
 
 
@@ -21,6 +22,8 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         ws = ensure_default_workspace(db)
+        apply_execution_settings(ws)
+        reconcile_interrupted_runs(db)
         sync_company_state_markdown(db, ws)
     finally:
         db.close()

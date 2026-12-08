@@ -6,6 +6,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+def make_event(run_id: int, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """The one SSE event shape: {type, run_id, timestamp, data}."""
+    return {
+        "type": event_type,
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data": payload,
+    }
+
+
 class RunEventBus:
     """In-memory async pub/sub per CEO run for Server-Sent Events."""
 
@@ -25,13 +35,11 @@ class RunEventBus:
         if q in subs:
             subs.remove(q)
 
+    def history(self, run_id: int) -> list[dict[str, Any]]:
+        return list(self._history.get(run_id, []))
+
     async def publish(self, run_id: int, event_type: str, payload: dict[str, Any]) -> None:
-        event = {
-            "type": event_type,
-            "run_id": run_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": payload,
-        }
+        event = make_event(run_id, event_type, payload)
         self._history[run_id].append(event)
         for q in list(self._subscribers.get(run_id, [])):
             await q.put(event)

@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import AgentDefinition, ApprovalRequest, KeyResult, Task, Workspace
+from app.db.models import ApprovalRequest, Task
 
 
 class VerificationService:
-    """Independently verifies tool side-effects and approved action mutations."""
+    """Independently verifies agent tool side-effects. Approved actions verify in app.services.approvals."""
 
     @staticmethod
     def verify_tool_calls(db: Session, workspace_id: int, tool_calls: list[dict[str, Any]]) -> tuple[bool, dict[str, Any]]:
@@ -55,11 +54,11 @@ class VerificationService:
 
             elif tool_name == "compute_financial_health":
                 runway = output.get("runway_months")
-                valid = isinstance(runway, (int, float)) and runway >= 0
+                valid = runway is None or (isinstance(runway, (int, float)) and runway >= 0)
                 checks.append({
                     "name": "financial_math_check",
                     "passed": valid,
-                    "detail": f"Runway verified at {runway} months" if valid else "Invalid runway calculation",
+                    "detail": (f"Runway verified at {runway} months" if runway is not None else "No burn: runway unlimited") if valid else "Invalid runway calculation",
                 })
                 if not valid:
                     all_passed = False
@@ -91,52 +90,3 @@ class VerificationService:
                 checks.append({"name": f"{tool_name}:completed", "passed": True, "detail": "Tool completed without errors"})
 
         return all_passed, {"passed": all_passed, "checks": checks}
-
-    @staticmethod
-    def verify_approval_execution(db: Session, workspace: Workspace, approval: ApprovalRequest) -> tuple[bool, str]:
-        if approval.execution_status != "executed":
-            return False, f"Execution status is '{approval.execution_status}'."
-
-        action_type = approval.action_type
-        payload = approval.action_payload_json or {}
-
-        if action_type == "update_mission":
-            expected_mission = payload.get("mission")
-            if expected_mission and workspace.mission != expected_mission:
-                return False, "Workspace mission did not match approved payload."
-            return True, "Verified updated mission persisted in workspace memory."
-
-        if action_type == "update_okrs":
-            for item in payload.get("key_results", []):
-                kr = db.query(KeyResult).filter(
-                    KeyResult.workspace_id == workspace.id,
-                    KeyResult.code == item.get("code"),
-                ).first()
-                if not kr:
-                    return False, f"KeyResult {item.get('code')} not found."
-            return True, "Verified updated Key Results persisted in database."
-
-        if action_type in ("approve_expense", "update_billing", "update_payroll"):
-            res = approval.execution_result_json or {}
-            if workspace.cash_on_hand == res.get("new_cash_on_hand"):
-                return True, f"Verified financial ledger updated (cash_on_hand=${workspace.cash_on_hand:,.2f})."
-            return False, "Cash balance mismatch after execution."
-
-        if action_type in ("activate_agent", "hire_agent"):
-            agent_key = str(payload.get("agent_key", "growth"))
-            agent = db.query(AgentDefinition).filter(
-                AgentDefinition.workspace_id == workspace.id,
-                AgentDefinition.key == agent_key,
-            ).first()
-            if agent and agent.status == "active":
-                return True, f"Verified agent '{agent_key}' is now active."
-            return False, f"Agent '{agent_key}' status verification failed."
-
-        if action_type == "publish_release":
-            rel_path = (approval.execution_result_json or {}).get("release_artifact", "")
-            full = settings.data_dir / "workspaces" / str(workspace.id) / "vault" / rel_path
-            if full.is_file() and full.stat().st_size > 0:
-                return True, f"Verified release artifact created at vault/{rel_path}."
-            return False, "Release artifact file missing on disk."
-
-        return True, "Verified approved action execution result."

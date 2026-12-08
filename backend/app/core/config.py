@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,13 +28,17 @@ class Settings(BaseSettings):
     port: int = 8000
     api_prefix: str = "/api"
 
-    # Storage & Database
+    # Storage & Database (an empty database_url means data_dir/helmos.db)
     data_dir: Path = DEFAULT_DATA_DIR
-    database_url: str = f"sqlite:///{(DEFAULT_DATA_DIR / 'helmos.db').as_posix()}"
+    database_url: str = ""
 
-    # AI Provider Selection
-    default_ai_provider: str = "auto"  # auto | gemini | openai | anthropic | local-rule-engine
-    default_ai_model: str = ""
+    # AI Provider Selection: bedrock | anthropic | openai | gemini | local-rule-engine
+    default_ai_provider: str = "bedrock"
+
+    # AWS Bedrock (Haiku-class models only; see BEDROCK_ALLOWED_MODELS)
+    bedrock_api_key: str = Field(default="", validation_alias=AliasChoices("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_API_KEY"))
+    aws_region: str = Field(default="us-east-1", validation_alias=AliasChoices("AWS_REGION", "AWS_DEFAULT_REGION"))
+    default_bedrock_model: str = "anthropic.claude-haiku-5-5"
 
     # Google Gemini
     gemini_api_key: str = ""
@@ -45,7 +51,7 @@ class Settings(BaseSettings):
 
     # Anthropic Claude
     anthropic_api_key: str = ""
-    default_anthropic_model: str = "claude-3-5-sonnet-20241022"
+    default_anthropic_model: str = "claude-haiku-5-5"
 
     # Orchestration Guardrails
     max_agent_calls_per_run: int = 6
@@ -66,6 +72,13 @@ class Settings(BaseSettings):
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
+
+    @field_validator("default_ai_provider")
+    @classmethod
+    def _no_auto_provider(cls, value: str) -> str:
+        # "auto" picked whichever provider had a key, falling back silently; it is gone.
+        value = value.strip().lower()
+        return "bedrock" if value in ("", "auto") else value
 
 
 settings = Settings()

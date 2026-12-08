@@ -106,7 +106,7 @@ class WorkspaceOut(BaseModel):
     budget_spent: float
     monthly_burn: float
     cash_on_hand: float
-    runway_months: float
+    runway_months: float | None  # None when monthly burn is 0 (infinite runway)
     next_payroll_date: str
     team: list[TeamMember]
     departments: list[DepartmentInfo]
@@ -122,6 +122,7 @@ class WorkspaceOut(BaseModel):
     has_api_key: bool
     notes: str
     key_results: list[KeyResultOut]
+    is_configured: bool  # true once name and mission are set
     created_at: datetime
     updated_at: datetime
 
@@ -161,8 +162,10 @@ class ProviderInfoOut(BaseModel):
     display_name: str
     description: str
     supported_models: list[str]
+    allowed_models: list[str]  # non-empty means the model must be one of these (bedrock: Haiku-class only)
     active_model: str
     base_url: str
+    region: str | None  # bedrock only
     has_credentials: bool
     credential_source: str  # database | environment | none
     masked_api_key: str
@@ -178,6 +181,7 @@ class ProviderUpdateIn(BaseModel):
     clear_api_key: bool = False
     model: str | None = None
     base_url: str | None = None
+    region: str | None = None
     is_enabled: bool | None = None
     activate: bool = False
 
@@ -396,9 +400,27 @@ class ReadinessReportOut(BaseModel):
     checked_at: datetime
 
 
+class DashboardMetricsOut(BaseModel):
+    active_agents: int
+    total_agents: int
+    running_workflows: int
+    pending_approvals: int  # status pending or changes_requested: awaiting the founder
+    open_tasks: int  # status assigned, in_progress or blocked
+    completed_tasks: int
+    runway_months: float | None  # None when monthly burn is 0
+    monthly_burn: float
+    total_runs: int
+
+
+class WorkflowOut(BaseModel):
+    key: str
+    label: str
+    description: str
+
+
 class DashboardSummaryOut(BaseModel):
     workspace: WorkspaceOut
-    metrics: dict[str, Any]
+    metrics: DashboardMetricsOut
     agents: list[AgentOut]
     recent_decisions: list[DecisionOut]
     recent_activity: list[ActivityLogOut]

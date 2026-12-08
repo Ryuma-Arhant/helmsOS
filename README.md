@@ -12,19 +12,25 @@ HelmOS is a standalone, interactive AI Startup Operating System where founders d
   - `Approval Center` (backend-enforced PolicyEngine gates, payload inspection/editing, verification)
   - `Company Memory` (mission, vision, stage, OKRs, financials, team, departments, policies, repo)
   - `Reports & History` (CEO runs, agent executions, verified actions, failures, decisions, Vault viewer)
-  - `Settings & AI` (Google Gemini, OpenAI, Anthropic Claude, Local Rule Engine, guardrails, security)
+  - `Settings & AI` (AWS Bedrock Haiku (default), Anthropic Claude, OpenAI, Google Gemini, Local Rule Engine, guardrails, security)
 - **Backend (`backend/`)**: Python + FastAPI + SQLAlchemy (SQLite) + Server-Sent Events (SSE).
 - **Persistent Memory & Vault (`data/`)**: Structured SQLite persistence (`data/helmos.db`) synchronized with inspectable Markdown artifacts (`data/workspaces/<id>/vault/`).
 
 ## Environment & AI Provider Setup
 
-1. Copy the template if needed (`backend/.env` is pre-generated for local development with a random `HELMOS_SECRET_KEY` and empty API key placeholders):
+HelmOS starts with no company data. A fresh database holds only the agent roster and provider settings; the founder fills in company name, mission, stage, objective and finances on first launch (`is_configured` turns true once name and mission are set).
+
+AI calls run on **AWS Bedrock with Haiku-class models only** by default.
+
+1. Copy the template if needed: `cp backend/.env.example backend/.env`.
+2. Put your Bedrock API key in `backend/.env` as `AWS_BEARER_TOKEN_BEDROCK=...` and set `AWS_REGION` (default `us-east-1`). You can also store the key, region and model in **Settings & AI**; dashboard-stored keys are encrypted at rest with Fernet using `HELMOS_SECRET_KEY` (or `data/.helmos.key`) and always masked in API responses.
+3. The only allowed Bedrock model is listed in `BEDROCK_ALLOWED_MODELS` in `backend/app/services/llm_provider.py` (today `anthropic.claude-haiku-5-5`). Saving or running any other Bedrock model is rejected with HTTP 400 / a configuration error. Calls use `max_tokens=16000` and `effort: low`.
+4. Check the key with one real Haiku call (prints model, stop reason, token usage and parsed JSON; never prints the key):
    ```bash
-   cp backend/.env.example backend/.env
+   cd backend && .venv/Scripts/python.exe scripts/bedrock_smoke.py
    ```
-2. Add credentials in `backend/.env` (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) **or** configure and test providers directly in **Settings & AI** in the web dashboard.
-3. Stored dashboard credentials are encrypted at rest with Fernet (`cryptography`) using `HELMOS_SECRET_KEY` (or external `data/.helmos.key` outside SQLite) and are always masked in API responses and UI.
-4. When an external provider fails or lacks credentials, HelmOS surfaces the exact error rather than silently switching to the local rule engine; founders can explicitly choose to re-run with `local-rule-engine` (offline fallback).
+5. Other providers (`anthropic`, `openai`, `gemini`) remain available in Settings. `local-rule-engine` is a deterministic offline engine.
+6. No silent fallback: a missing key, a disallowed model, or a provider error fails the CEO Run with an explicit error type. The founder can then choose **Retry with local engine** (`POST /api/runs/{id}/retry-fallback`).
 
 ## Local Setup & Run Commands
 

@@ -11,6 +11,23 @@ from app.core.config import settings
 from app.db.models import AgentDefinition, KeyResult, Task, Workspace
 from app.services.policy import PolicyEngine, requires_human_approval
 
+OPEN_TASK_STATUSES: tuple[str, ...] = ("assigned", "in_progress", "blocked")
+
+
+class ToolPermissionError(PermissionError):
+    """An agent called a tool its permissions_json does not list."""
+
+
+def runway_months(cash_on_hand: float, monthly_burn: float) -> float | None:
+    """Months of cash at the current burn; None means no burn (infinite runway)."""
+    if monthly_burn <= 0:
+        return None
+    return round(max(cash_on_hand, 0.0) / monthly_burn, 1)
+
+
+def format_runway(months: float | None) -> str:
+    return "unlimited (no burn)" if months is None else f"{months}"
+
 
 def get_vault_root(workspace_id: int) -> Path:
     root = settings.data_dir / "workspaces" / str(workspace_id) / "vault"
@@ -33,10 +50,10 @@ def write_vault_document(workspace_id: int, relative_path: str, content: str) ->
 def sync_company_state_markdown(db: Session, workspace: Workspace) -> str:
     krs = db.query(KeyResult).filter(KeyResult.workspace_id == workspace.id).all()
     agents = db.query(AgentDefinition).filter(AgentDefinition.workspace_id == workspace.id).all()
-    runway = round(workspace.cash_on_hand / workspace.monthly_burn, 1) if workspace.monthly_burn > 0 else 999.0
+    runway = format_runway(runway_months(workspace.cash_on_hand, workspace.monthly_burn))
 
     lines = [
-        f"# Company State — {workspace.name}",
+        f"# Company State — {workspace.name or '(company not configured)'}",
         "",
         f"> Last updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         "",
@@ -95,14 +112,15 @@ def sync_company_state_markdown(db: Session, workspace: Workspace) -> str:
 
 def compute_financial_health(workspace: Workspace) -> dict[str, Any]:
     remaining_budget = max(0.0, workspace.budget_total - workspace.budget_spent)
-    runway_cash = round(workspace.cash_on_hand / workspace.monthly_burn, 1) if workspace.monthly_burn > 0 else 999.0
-    runway_budget = round(remaining_budget / workspace.monthly_burn, 1) if workspace.monthly_burn > 0 else 999.0
-    effective_runway = runway_cash
+    effective_runway = runway_months(workspace.cash_on_hand, workspace.monthly_burn)
+    runway_budget = runway_months(remaining_budget, workspace.monthly_burn)
     team_count = max(1, len(workspace.team_json or []))
     burn_per_person = round(workspace.monthly_burn / team_count, 2)
 
     alerts: list[str] = []
-    if effective_runway < 6:
+    if effective_runway is None:
+        pass
+    elif effective_runway < 6:
         alerts.append(f"CRITICAL: Cash runway is {effective_runway} months (< 6 months).")
     elif effective_runway < 12:
         alerts.append(f"WARNING: Cash runway is {effective_runway} months (< 12 months).")
@@ -166,11 +184,11 @@ def run_readiness_audit(db: Session, workspace: Workspace) -> dict[str, Any]:
     if workspace.monthly_burn <= 0 or workspace.cash_on_hand <= 0:
         score -= 10
         critical.append({"area": "Budget", "detail": "Monthly burn and cash on hand must be positive numbers."})
-    elif fin["runway_months"] < 3:
+    elif fin["runway_months"] is not None and fin["runway_months"] < 3:
         score -= 10
         critical.append({"area": "Runway", "detail": f"Runway critically low ({fin['runway_months']} months)."})
     else:
-        passed.append(f"Runway math coherent ({fin['runway_months']} months at ${workspace.monthly_burn:,.0f}/mo burn).")
+        passed.append(f"Runway math coherent ({format_runway(fin['runway_months'])} months at ${workspace.monthly_burn:,.0f}/mo burn).")
 
     for alert in fin["alerts"]:
         if alert.startswith("WARNING"):
@@ -233,11 +251,13 @@ def run_readiness_audit(db: Session, workspace: Workspace) -> dict[str, Any]:
         recommendations.append("External connectors (GitHub, Slack, Stripe, Analytics) are unconfigured; agents operate on local workspace memory and tools.")
 
     # 8. AI Provider check
-    has_key = bool(workspace.ai_api_key) or any(
-        bool(os.environ.get(k)) for k in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY")
-    )
-    if not has_key and workspace.ai_provider in ("auto", "local-rule-engine"):
-        recommendations.append("No external LLM API key configured; CEO sessions run in deterministic local-rule-engine mode.")
+    from app.services.llm_provider import LOCAL_ENGINE, resolve_provider_settings
+
+    provider_cfg = resolve_provider_settings(db, workspace)
+    if provider_cfg.key == LOCAL_ENGINE:
+        recommendations.append("CEO sessions run on the deterministic local rule engine; activate AWS Bedrock in Settings for model-backed sessions.")
+    elif provider_cfg.configuration_error():
+        recommendations.append(str(provider_cfg.configuration_error()))
 
     score = max(0, min(100, score))
     status = "critical" if critical else ("warnings" if warnings else "ready")
@@ -312,8 +332,9 @@ def create_task_for_agent(
         "founder": "FND",
     }
     prefix = prefix_map.get(assigned_agent, "TSK")
-    count = db.query(Task).filter(Task.workspace_id == workspace_id, Task.code.like(f"{prefix}-%")).count()
-    code = f"{prefix}-{count + 1:03d}"
+    existing = db.query(Task.code).filter(Task.workspace_id == workspace_id, Task.code.like(f"{prefix}-%")).all()
+    numbers = [int(c.split("-", 1)[1]) for (c,) in existing if c.split("-", 1)[1].isdigit()]
+    code = f"{prefix}-{max(numbers, default=0) + 1:03d}"
 
     task = Task(
         workspace_id=workspace_id,
@@ -343,7 +364,11 @@ def execute_permitted_tool(
     args: dict[str, Any],
     ceo_run_id: int | None = None,
 ) -> dict[str, Any]:
-    """Centralized tool dispatcher enforcing backend authorization policies."""
+    """Centralized tool dispatcher enforcing agent permissions and backend authorization policies."""
+    agent = db.query(AgentDefinition).filter(AgentDefinition.workspace_id == workspace.id, AgentDefinition.key == agent_key).first()
+    if agent is None or tool_name not in (agent.permissions_json or []):
+        raise ToolPermissionError(f"Permission denied: agent '{agent_key}' is not allowed to use tool '{tool_name}'.")
+
     if tool_name == "write_vault_document":
         rel = write_vault_document(workspace.id, str(args.get("relative_path", "notes.md")), str(args.get("content", "")))
         return {"tool": tool_name, "ok": True, "output": {"relative_path": rel}}

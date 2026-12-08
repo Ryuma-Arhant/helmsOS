@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
@@ -36,6 +36,7 @@ from app.schemas.domain import (
     ApprovalOut,
     CEORunCreate,
     CEORunOut,
+    DashboardMetricsOut,
     DashboardSummaryOut,
     DecisionOut,
     ExecutionSettingsIn,
@@ -49,26 +50,35 @@ from app.schemas.domain import (
     TaskUpdate,
     WorkspaceCreate,
     WorkspaceOut,
+    WorkflowOut,
     WorkspaceUpdate,
 )
-from app.services.events import event_bus
+from app.services import runs as run_lifecycle
+from app.services import approvals as approval_lifecycle
+from app.services.events import event_bus, make_event
 from app.services.llm_provider import (
     PROVIDER_CATALOG,
+    active_provider_key,
     list_provider_statuses,
-    resolve_provider,
-    test_provider_connection,
+    model_rejection,
+    resolve_provider_settings,
 )
 from app.services.orchestrator import Orchestrator
-from app.services.policy import PolicyEngine, requires_human_approval
-from app.services.seed import DEFAULT_AGENTS, ensure_default_workspace
+from app.services.policy import PolicyEngine
+from app.services.providers import test_provider_connection
+from app.services.runs import TERMINAL_EVENT_TYPES, RunProviders, RunStatus
+from app.services.seed import DEFAULT_AGENTS, EXECUTION_SETTING_FIELDS, apply_execution_settings, ensure_provider_configs
 from app.services.tools import (
+    OPEN_TASK_STATUSES,
     compute_financial_health,
     create_task_for_agent,
     get_vault_root,
     run_readiness_audit,
     sync_company_state_markdown,
 )
-from app.services.verifier import VerificationService
+from app.services.workflows import WORKFLOWS, WORKFLOWS_BY_KEY
+
+SSE_HEARTBEAT_SECONDS = 15.0
 
 router = APIRouter()
 orchestrator = Orchestrator()
@@ -77,7 +87,7 @@ orchestrator = Orchestrator()
 def _serialize_workspace(db: Session, ws: Workspace) -> WorkspaceOut:
     krs = db.query(KeyResult).filter(KeyResult.workspace_id == ws.id).order_by(KeyResult.id.asc()).all()
     fin = compute_financial_health(ws)
-    resolved = resolve_provider(ws, db=db)
+    resolved = resolve_provider_settings(db, ws)
     return WorkspaceOut(
         id=ws.id,
         name=ws.name,
@@ -101,12 +111,13 @@ def _serialize_workspace(db: Session, ws: Workspace) -> WorkspaceOut:
         local_repo_path=ws.local_repo_path,
         remote_repo_url=ws.remote_repo_url,
         connectors=ws.connectors_json or {},
-        ai_provider=ws.ai_provider or resolved.provider,
-        ai_model=ws.ai_model or resolved.model,
+        ai_provider=resolved.key,
+        ai_model=resolved.model,
         ai_base_url=ws.ai_base_url,
         has_api_key=bool(resolved.api_key),
         notes=ws.notes,
         key_results=[KeyResultOut.model_validate(k) for k in krs],
+        is_configured=bool(ws.name.strip() and ws.mission.strip()),
         created_at=ws.created_at,
         updated_at=ws.updated_at,
     )
@@ -264,13 +275,18 @@ def _serialize_run(db: Session, r: CEORun, include_executions: bool = True) -> C
 
 
 def _get_active_workspace(db: Session, workspace_id: int | None = None) -> Workspace:
-    ensure_default_workspace(db)
-    if workspace_id is not None:
-        ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
-        if not ws:
-            raise HTTPException(status_code=404, detail="Workspace not found")
-        return ws
-    return db.query(Workspace).order_by(Workspace.id.asc()).first()
+    """Looks up the workspace; seeding happens once at startup, never per request."""
+    q = db.query(Workspace)
+    ws = q.filter(Workspace.id == workspace_id).first() if workspace_id is not None else q.order_by(Workspace.id.asc()).first()
+    if not ws:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return ws
+
+
+def _reject_disallowed_model(provider_key: str, model: str) -> None:
+    rejection = model_rejection(provider_key, model) if model else ""
+    if rejection:
+        raise HTTPException(status_code=400, detail=rejection)
 
 
 # ---------------------------------------------------------------------------
@@ -280,17 +296,20 @@ def _get_active_workspace(db: Session, workspace_id: int | None = None) -> Works
 @router.get("/health")
 def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     ws = _get_active_workspace(db)
-    resolved = resolve_provider(ws, db=db)
+    resolved = resolve_provider_settings(db, ws)
+    is_local = resolved.key == "local-rule-engine"
+    config_error = None if is_local else resolved.configuration_error()
     return {
         "status": "ok",
         "product": settings.app_name,
         "version": settings.app_version,
         "env": settings.app_env,
         "workspace_id": ws.id,
-        "ai_provider": resolved.provider,
+        "ai_provider": resolved.key,
         "ai_model": resolved.model,
-        "execution_mode": resolved.execution_mode,
-        "external_llm_configured": bool(resolved.api_key) and resolved.provider != "local-rule-engine",
+        "execution_mode": "local_fallback" if is_local else "external_ai",
+        "external_llm_configured": not is_local and config_error is None,
+        "provider_configuration_error": str(config_error) if config_error else "",
     }
 
 
@@ -301,7 +320,7 @@ def get_dashboard(workspace_id: int | None = None, db: Session = Depends(get_db)
     tasks = db.query(Task).filter(Task.workspace_id == ws.id).order_by(desc(Task.created_at)).all()
     approvals = (
         db.query(ApprovalRequest)
-        .filter(ApprovalRequest.workspace_id == ws.id, ApprovalRequest.status == "pending")
+        .filter(ApprovalRequest.workspace_id == ws.id, ApprovalRequest.status.in_(approval_lifecycle.DECIDABLE_STATUSES))
         .order_by(desc(ApprovalRequest.created_at))
         .all()
     )
@@ -328,24 +347,24 @@ def get_dashboard(workspace_id: int | None = None, db: Session = Depends(get_db)
     )
 
     active_agent_count = sum(1 for a in agents if a.status in ("active", "busy"))
-    running_workflows = db.query(CEORun).filter(CEORun.workspace_id == ws.id, CEORun.status == "running").count()
-    open_tasks = [t for t in tasks if t.status in ("assigned", "in_progress", "blocked")]
+    running_workflows = db.query(CEORun).filter(CEORun.workspace_id == ws.id, CEORun.status == RunStatus.RUNNING).count()
+    open_tasks = [t for t in tasks if t.status in OPEN_TASK_STATUSES]
     completed_tasks = [t for t in tasks if t.status == "completed"]
     fin = compute_financial_health(ws)
 
     return DashboardSummaryOut(
         workspace=_serialize_workspace(db, ws),
-        metrics={
-            "active_agents": active_agent_count,
-            "total_agents": len(agents),
-            "running_workflows": running_workflows,
-            "pending_approvals": len(approvals),
-            "open_tasks": len(open_tasks),
-            "completed_tasks": len(completed_tasks),
-            "runway_months": fin["runway_months"],
-            "monthly_burn": fin["monthly_burn"],
-            "total_runs": db.query(CEORun).filter(CEORun.workspace_id == ws.id).count(),
-        },
+        metrics=DashboardMetricsOut(
+            active_agents=active_agent_count,
+            total_agents=len(agents),
+            running_workflows=running_workflows,
+            pending_approvals=len(approvals),
+            open_tasks=len(open_tasks),
+            completed_tasks=len(completed_tasks),
+            runway_months=fin["runway_months"],
+            monthly_burn=fin["monthly_burn"],
+            total_runs=db.query(CEORun).filter(CEORun.workspace_id == ws.id).count(),
+        ),
         agents=[_serialize_agent(a) for a in agents],
         recent_decisions=[
             DecisionOut(
@@ -374,7 +393,6 @@ def get_dashboard(workspace_id: int | None = None, db: Session = Depends(get_db)
 
 @router.get("/workspaces", response_model=list[WorkspaceOut])
 def list_workspaces(db: Session = Depends(get_db)) -> list[WorkspaceOut]:
-    ensure_default_workspace(db)
     rows = db.query(Workspace).order_by(Workspace.id.asc()).all()
     return [_serialize_workspace(db, w) for w in rows]
 
@@ -407,6 +425,7 @@ def create_workspace(payload: WorkspaceCreate, db: Session = Depends(get_db)) ->
     for ag in DEFAULT_AGENTS:
         db.add(AgentDefinition(workspace_id=ws.id, **ag))
     db.commit()
+    ensure_provider_configs(db, ws.id)
     db.refresh(ws)
     sync_company_state_markdown(db, ws)
     return _serialize_workspace(db, ws)
@@ -425,6 +444,9 @@ def update_active_workspace(
     db: Session = Depends(get_db),
 ) -> WorkspaceOut:
     ws = _get_active_workspace(db, workspace_id)
+    if payload.ai_provider is not None and payload.ai_provider not in PROVIDER_CATALOG:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider '{payload.ai_provider}'")
+    _reject_disallowed_model(payload.ai_provider or active_provider_key(ws), payload.ai_model or "")
 
     scalar_fields = [
         "name", "mission", "vision", "industry", "stage", "tech_stack",
@@ -485,7 +507,7 @@ async def test_ai_provider(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     ws = _get_active_workspace(db, workspace_id)
-    return await test_provider_connection(ws, db=db, provider_key=provider_key)
+    return await test_provider_connection(db, ws, provider_key or "")
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +549,7 @@ def update_provider_config(
         cfg.encrypted_api_key = encrypt_secret(payload.api_key.strip())
 
     if payload.model is not None:
+        _reject_disallowed_model(key_norm, payload.model.strip())
         cfg.model = payload.model.strip()
         if ws.ai_provider == key_norm:
             ws.ai_model = cfg.model
@@ -534,6 +557,8 @@ def update_provider_config(
         cfg.base_url = payload.base_url.strip()
         if ws.ai_provider == key_norm:
             ws.ai_base_url = cfg.base_url
+    if payload.region is not None:
+        cfg.region = payload.region.strip()
     if payload.is_enabled is not None:
         cfg.is_enabled = payload.is_enabled
 
@@ -565,14 +590,16 @@ async def test_specific_provider(
     if key_norm not in PROVIDER_CATALOG:
         raise HTTPException(status_code=404, detail=f"Unsupported provider '{provider_key}'")
     ws = _get_active_workspace(db, workspace_id)
-    res = await test_provider_connection(ws, db=db, provider_key=key_norm)
+    res = await test_provider_connection(db, ws, key_norm)
     return ProviderTestOut(**res)
 
 
 @router.get("/settings/system")
 def get_system_settings(workspace_id: int | None = None, db: Session = Depends(get_db)) -> dict[str, Any]:
     ws = _get_active_workspace(db, workspace_id)
-    resolved = resolve_provider(ws, db=db)
+    resolved = resolve_provider_settings(db, ws)
+    is_local = resolved.key == "local-rule-engine"
+    config_error = None if is_local else resolved.configuration_error()
     env_file_exists = (BACKEND_DIR / ".env").is_file()
     key_file_exists = (settings.data_dir / ".helmos.key").is_file()
     return {
@@ -586,12 +613,14 @@ def get_system_settings(workspace_id: int | None = None, db: Session = Depends(g
             "database_backend": "sqlite" if settings.database_url.startswith("sqlite") else "external",
         },
         "active_provider": {
-            "configured_preference": ws.ai_provider,
-            "resolved_provider": resolved.provider,
+            "configured_preference": ws.ai_provider or settings.default_ai_provider,
+            "resolved_provider": resolved.key,
             "resolved_model": resolved.model,
-            "execution_mode": resolved.execution_mode,
+            "execution_mode": "local_fallback" if is_local else "external_ai",
             "credential_source": resolved.credential_source,
+            "configuration_error": str(config_error) if config_error else "",
         },
+        "expense_approval_threshold_usd": settings.expense_approval_threshold_usd,
         "execution_limits": {
             "max_agent_calls_per_run": settings.max_agent_calls_per_run,
             "max_recursion_depth": settings.max_recursion_depth,
@@ -612,34 +641,20 @@ def get_system_settings(workspace_id: int | None = None, db: Session = Depends(g
 
 @router.patch("/settings/execution")
 def update_execution_settings(payload: ExecutionSettingsIn, workspace_id: int | None = None, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Persists guardrail overrides on the workspace and applies them now; startup re-applies them."""
     ws = _get_active_workspace(db, workspace_id)
-    for field in (
-        "max_agent_calls_per_run",
-        "max_recursion_depth",
-        "max_run_duration_seconds",
-        "max_retries_per_agent",
-        "max_token_budget_per_run",
-        "expense_approval_threshold_usd",
-    ):
-        val = getattr(payload, field)
-        if val is not None:
-            setattr(settings, field, val)
+    changes = payload.model_dump(exclude_none=True)
+    ws.execution_settings_json = {**(ws.execution_settings_json or {}), **changes}
+    apply_execution_settings(ws)
     db.add(ActivityLog(
         workspace_id=ws.id,
         event_type="execution_limits_updated",
         actor="founder",
         summary="Updated runtime execution guardrails and spend threshold",
-        details_json=payload.model_dump(exclude_none=True),
+        details_json=changes,
     ))
     db.commit()
-    return {
-        "max_agent_calls_per_run": settings.max_agent_calls_per_run,
-        "max_recursion_depth": settings.max_recursion_depth,
-        "max_run_duration_seconds": settings.max_run_duration_seconds,
-        "max_retries_per_agent": settings.max_retries_per_agent,
-        "max_token_budget_per_run": settings.max_token_budget_per_run,
-        "expense_approval_threshold_usd": settings.expense_approval_threshold_usd,
-    }
+    return {field: getattr(settings, field) for field in EXECUTION_SETTING_FIELDS}
 
 
 @router.post("/workspaces/active/readiness", response_model=ReadinessReportOut)
@@ -719,6 +734,11 @@ def update_agent_status(
         ag.description = payload.description.strip()
     if payload.responsibilities is not None:
         ag.responsibilities_json = payload.responsibilities
+    new_provider = payload.preferred_provider.strip() if payload.preferred_provider is not None else ag.preferred_provider
+    new_model = payload.preferred_model.strip() if payload.preferred_model is not None else ag.preferred_model
+    if new_provider and new_provider not in PROVIDER_CATALOG:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider '{new_provider}'")
+    _reject_disallowed_model(new_provider or active_provider_key(ws), new_model)
     if payload.preferred_provider is not None:
         ag.preferred_provider = payload.preferred_provider.strip()
     if payload.preferred_model is not None:
@@ -837,6 +857,8 @@ def create_approval_request(
     workspace_id: int | None = None,
     db: Session = Depends(get_db),
 ) -> ApprovalOut:
+    if payload.action_type not in approval_lifecycle.ACTIONS:
+        raise HTTPException(status_code=400, detail=f"Unknown action type '{payload.action_type}'. Known: {', '.join(approval_lifecycle.ACTIONS)}.")
     ws = _get_active_workspace(db, workspace_id)
     req = PolicyEngine.queue_approval(
         db=db,
@@ -855,63 +877,30 @@ def create_approval_request(
     return _serialize_approval(req)
 
 
-@router.post("/approvals/{approval_id}/execute-unapproved")
-def guard_unapproved_execution(approval_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Explicit backend authorization boundary: rejects any attempt to execute without approval."""
-    app = db.query(ApprovalRequest).filter(ApprovalRequest.id == approval_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Approval request not found")
-    if app.status != "approved":
-        raise HTTPException(
-            status_code=403,
-            detail=f"Authorization denied: approval #{approval_id} has status '{app.status}' and cannot be executed.",
-        )
-    ws = _get_active_workspace(db, app.workspace_id)
-    res = PolicyEngine.execute_approved_action(db, ws, app)
-    verified, notes = VerificationService.verify_approval_execution(db, ws, app)
-    app.verified = verified
-    app.verification_notes = notes
-    db.commit()
-    return {"executed": True, "result": res, "verified": verified, "verification_notes": notes}
+@router.post("/approvals/{approval_id}/execute")
+def execute_approval(approval_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Executes an approved action once. Repeating the call returns the stored result with already_executed=true."""
+    try:
+        outcome = approval_lifecycle.execute_approval(db, approval_id)
+    except approval_lifecycle.ApprovalError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    app = outcome.approval
+    return {
+        "already_executed": outcome.already_executed,
+        "executed": app.execution_status == "executed",
+        "result": app.execution_result_json or {},
+        "verified": app.verified,
+        "verification_notes": app.verification_notes,
+        "approval": _serialize_approval(app),
+    }
 
 
 @router.post("/approvals/{approval_id}/decide", response_model=ApprovalOut)
 def decide_approval(approval_id: int, payload: ApprovalDecisionIn, db: Session = Depends(get_db)) -> ApprovalOut:
-    app = db.query(ApprovalRequest).filter(ApprovalRequest.id == approval_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Approval request not found")
-    if app.status not in ("pending", "changes_requested"):
-        raise HTTPException(status_code=400, detail=f"Approval #{approval_id} already finalized as '{app.status}'.")
-
-    ws = _get_active_workspace(db, app.workspace_id)
-    if payload.modified_payload is not None:
-        merged = dict(app.action_payload_json or {})
-        merged.update(payload.modified_payload)
-        app.action_payload_json = merged
-
-    app.status = payload.decision
-    app.reviewer_note = payload.reviewer_note
-    app.decided_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(app)
-
-    if payload.decision == "approved":
-        PolicyEngine.execute_approved_action(db, ws, app)
-        verified, notes = VerificationService.verify_approval_execution(db, ws, app)
-        app.verified = verified
-        app.verification_notes = notes
-        sync_company_state_markdown(db, ws)
-    else:
-        db.add(ActivityLog(
-            workspace_id=ws.id,
-            event_type=f"approval_{payload.decision}",
-            actor="founder",
-            summary=f"Founder marked '{app.title}' as {payload.decision}",
-            details_json={"approval_id": app.id, "note": payload.reviewer_note},
-        ))
-
-    db.commit()
-    db.refresh(app)
+    try:
+        app = approval_lifecycle.decide(db, approval_id, payload.decision, payload.reviewer_note, payload.modified_payload)
+    except approval_lifecycle.ApprovalError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return _serialize_approval(app)
 
 
@@ -919,12 +908,17 @@ def decide_approval(approval_id: int, payload: ApprovalDecisionIn, db: Session =
 # CEO Runs & Live SSE Streaming
 # ---------------------------------------------------------------------------
 
-async def _run_orchestrator_task(workspace_id: int, run_id: int, target_agents: list[str] | None) -> None:
+async def _execute_run_in_background(workspace_id: int, run_id: int, providers: RunProviders, target_agents: list[str] | None) -> None:
     db = SessionLocal()
     try:
-        await orchestrator.execute_run(db, workspace_id, run_id, target_agents=target_agents)
+        await orchestrator.execute_run(db, workspace_id, run_id, providers, target_agents=target_agents)
     finally:
         db.close()
+
+
+@router.get("/workflows", response_model=list[WorkflowOut])
+def list_workflows() -> list[WorkflowOut]:
+    return [WorkflowOut(key=w.key, label=w.label, description=w.description) for w in WORKFLOWS]
 
 
 @router.get("/runs", response_model=list[CEORunOut])
@@ -939,31 +933,16 @@ async def start_ceo_run(
     payload: CEORunCreate,
     background_tasks: BackgroundTasks,
     workspace_id: int | None = None,
-    sync: bool = Query(default=False, description="Run synchronously when true (useful for deterministic tests)"),
     db: Session = Depends(get_db),
 ) -> CEORunOut:
+    if payload.workflow_name not in WORKFLOWS_BY_KEY:
+        raise HTTPException(status_code=400, detail=f"Unknown workflow '{payload.workflow_name}'.")
     ws = _get_active_workspace(db, workspace_id)
-    resolved = resolve_provider(ws, db=db)
-    run = CEORun(
-        workspace_id=ws.id,
-        objective=payload.objective.strip(),
-        mode=payload.mode,
-        workflow_name=payload.workflow_name,
-        status="running",
-        provider_used=resolved.provider,
-        model_used=resolved.model,
-        execution_mode=resolved.execution_mode,
-        fallback_available=True,
+    providers = run_lifecycle.resolve_run_providers(db, ws)
+    run = run_lifecycle.create_run(
+        db, ws, objective=payload.objective, mode=payload.mode, workflow_name=payload.workflow_name, providers=providers
     )
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-
-    if sync:
-        completed = await orchestrator.execute_run(db, ws.id, run.id, target_agents=payload.target_agents)
-        return _serialize_run(db, completed, include_executions=True)
-
-    background_tasks.add_task(_run_orchestrator_task, ws.id, run.id, payload.target_agents)
+    background_tasks.add_task(_execute_run_in_background, ws.id, run.id, providers, payload.target_agents)
     return _serialize_run(db, run, include_executions=True)
 
 
@@ -972,62 +951,25 @@ def cancel_run(run_id: int, db: Session = Depends(get_db)) -> CEORunOut:
     run = db.query(CEORun).filter(CEORun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="CEO run not found")
-    if run.status != "running":
+    if run.status != RunStatus.RUNNING:
         raise HTTPException(status_code=400, detail=f"Only running workflows can be cancelled (current status: {run.status}).")
-    run.status = "cancelled"
-    run.error_message = "Workflow cancelled by founder."
-    run.completed_at = datetime.now(timezone.utc)
-    db.add(ActivityLog(
-        workspace_id=run.workspace_id,
-        event_type="ceo_run_cancelled",
-        actor="founder",
-        summary=f"Founder cancelled running CEO session #{run.id}",
-        details_json={"run_id": run.id},
-    ))
-    db.commit()
-    db.refresh(run)
+    run = run_lifecycle.cancel_run(db, run)
     return _serialize_run(db, run, include_executions=True)
 
 
 @router.post("/runs/{run_id}/retry-fallback", response_model=CEORunOut, status_code=201)
-async def retry_run_with_fallback(
-    run_id: int,
-    background_tasks: BackgroundTasks,
-    sync: bool = Query(default=False),
-    db: Session = Depends(get_db),
-) -> CEORunOut:
-    """Explicitly re-runs a failed session using the deterministic local-rule-engine fallback."""
+async def retry_run_with_fallback(run_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)) -> CEORunOut:
+    """Re-runs a session on the deterministic local rule engine. This is the only way a run falls back."""
     orig = db.query(CEORun).filter(CEORun.id == run_id).first()
     if not orig:
         raise HTTPException(status_code=404, detail="CEO run not found")
     ws = _get_active_workspace(db, orig.workspace_id)
-    run = CEORun(
-        workspace_id=ws.id,
-        objective=orig.objective,
-        mode=orig.mode,
-        workflow_name=orig.workflow_name,
-        status="running",
-        provider_used="local-rule-engine",
-        model_used="deterministic-company-engine-v1",
-        execution_mode="local_fallback",
-        fallback_available=True,
+    providers = run_lifecycle.resolve_run_providers(db, ws, local_only=True)
+    run = run_lifecycle.create_run(
+        db, ws, objective=orig.objective, mode=orig.mode, workflow_name=orig.workflow_name, providers=providers
     )
-    db.add(run)
-    db.commit()
-    db.refresh(run)
-
-    if sync:
-        completed = await orchestrator.execute_run(db, ws.id, run.id, force_local=True)
-        return _serialize_run(db, completed, include_executions=True)
-
-    async def _run_local():
-        db2 = SessionLocal()
-        try:
-            await orchestrator.execute_run(db2, ws.id, run.id, force_local=True)
-        finally:
-            db2.close()
-
-    background_tasks.add_task(_run_local)
+    target_agents = [s["agent"] for s in (orig.execution_plan_json or {}).get("steps", [])] or None
+    background_tasks.add_task(_execute_run_in_background, ws.id, run.id, providers, target_agents)
     return _serialize_run(db, run, include_executions=True)
 
 
@@ -1041,30 +983,37 @@ def get_run(run_id: int, db: Session = Depends(get_db)) -> CEORunOut:
 
 @router.get("/runs/{run_id}/stream")
 async def stream_run(run_id: int, db: Session = Depends(get_db)):
+    """SSE: replays the run's history, then live events, heartbeats every 15s, and closes after the terminal event."""
     run = db.query(CEORun).filter(CEORun.id == run_id).first()
     if not run:
         raise HTTPException(status_code=404, detail="CEO run not found")
-
+    status_at_subscribe = RunStatus(run.status)
+    error_at_subscribe = run.error_message or ""
+    has_history = bool(event_bus.history(run_id))
     q = event_bus.subscribe(run_id)
+
+    def _sse(ev: dict[str, Any]) -> dict[str, str]:
+        return {"event": ev["type"], "data": json.dumps(ev)}
 
     async def event_generator():
         try:
-            # If already finished and no events in queue, send terminal state
-            if run.status in ("completed", "failed", "awaiting_approval", "cancelled") and q.empty():
-                yield {
-                    "event": "run_completed" if run.status != "failed" else "run_failed",
-                    "data": json.dumps({"run_id": run.id, "status": run.status}),
-                }
+            if not has_history and status_at_subscribe in run_lifecycle.TERMINAL_STATUSES:
+                # History is gone (process restart): synthesize the terminal event with the full shape.
+                yield _sse(make_event(run_id, run_lifecycle.TERMINAL_EVENT[status_at_subscribe], {
+                    "status": status_at_subscribe.value,
+                    "error": error_at_subscribe,
+                    "synthesized": True,
+                }))
                 return
-
             while True:
                 try:
-                    ev = await asyncio.wait_for(q.get(), timeout=20.0)
-                    yield {"event": ev["type"], "data": json.dumps(ev)}
-                    if ev["type"] in ("run_completed", "run_failed"):
-                        break
+                    ev = await asyncio.wait_for(q.get(), timeout=SSE_HEARTBEAT_SECONDS)
                 except asyncio.TimeoutError:
-                    yield {"event": "heartbeat", "data": json.dumps({"run_id": run_id})}
+                    yield _sse(make_event(run_id, "heartbeat", {}))
+                    continue
+                yield _sse(ev)
+                if ev["type"] in TERMINAL_EVENT_TYPES:
+                    return
         finally:
             event_bus.unsubscribe(run_id, q)
 
