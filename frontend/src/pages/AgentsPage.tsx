@@ -1,73 +1,26 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Bot, CheckCircle2, KeyRound, Play, Save, Shield, Terminal } from 'lucide-react';
-import { api } from '../api/client';
-import type { Agent, AgentExecution, ProviderInfo, Task } from '../types';
+import { useAgent, useProviders, useUpdateAgent } from '../api/queries';
+import type { Agent, ProviderInfo } from '../types';
 import { StatusBadge } from '../components/StatusBadge';
+import { QueryGate } from '../components/QueryGate';
+import { useNotify } from '../components/Notices';
 
 interface Props {
   agents: Agent[];
-  providers: ProviderInfo[];
-  onRefresh: () => void;
 }
 
-export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) => {
-  const [selectedKey, setSelectedKey] = useState<string>(agents[0]?.key || 'ceo');
-  const [detail, setDetail] = useState<{ agent: Agent; executions: AgentExecution[]; tasks: Task[] } | null>(null);
-  const [loading, setLoading] = useState(false);
+export const AgentsPage: React.FC<Props> = ({ agents }) => {
+  const [selectedKey, setSelectedKey] = useState<string>(agents[0]?.key ?? 'ceo');
+  const detailQuery = useAgent(selectedKey);
+  const providersQuery = useProviders();
+  const updateAgent = useUpdateAgent();
 
-  const [roleEdit, setRoleEdit] = useState('');
-  const [descEdit, setDescEdit] = useState('');
-  const [prefProvider, setPrefProvider] = useState('');
-  const [prefModel, setPrefModel] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState('');
-
-  const loadDetail = async (key: string) => {
-    setLoading(true);
-    try {
-      const res = await api.getAgentDetail(key);
-      setDetail(res);
-      setRoleEdit(res.agent.role);
-      setDescEdit(res.agent.description);
-      setPrefProvider(res.agent.preferred_provider || '');
-      setPrefModel(res.agent.preferred_model || '');
-    } finally {
-      setLoading(false);
-    }
+  const handleToggleDormant = (ag: Agent) => {
+    updateAgent.mutate({ key: ag.key, payload: { status: ag.status === 'dormant' ? 'active' : 'dormant' } });
   };
 
-  useEffect(() => {
-    if (selectedKey) loadDetail(selectedKey);
-  }, [selectedKey, agents]);
-
-  const handleToggleDormant = async (ag: Agent) => {
-    const next = ag.status === 'dormant' ? 'active' : 'dormant';
-    await api.updateAgent(ag.key, { status: next });
-    onRefresh();
-    loadDetail(ag.key);
-  };
-
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeAgent) return;
-    setSaving(true);
-    setSavedNotice('');
-    try {
-      await api.updateAgent(activeAgent.key, {
-        role: roleEdit,
-        description: descEdit,
-        preferred_provider: prefProvider,
-        preferred_model: prefModel,
-      });
-      setSavedNotice('Agent configuration saved.');
-      onRefresh();
-      loadDetail(activeAgent.key);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const activeAgent = detail?.agent || agents.find((a) => a.key === selectedKey);
+  const activeAgent = agents.find((a) => a.key === selectedKey) ?? detailQuery.data?.agent;
 
   return (
     <div className="space-y-6">
@@ -125,6 +78,7 @@ export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) =>
             {activeAgent.key !== 'ceo' && (
               <button
                 onClick={() => handleToggleDormant(activeAgent)}
+                disabled={updateAgent.isPending}
                 className="w-full py-2 px-3 rounded-full border border-[rgba(10,10,10,0.2)] bg-[#EAE7E1]/70 text-xs font-bold uppercase tracking-wider text-[#0A0A0A] hover:bg-[#EAE7E1] hover:border-[#0A0A0A] flex items-center justify-center gap-1.5 transition"
               >
                 <Play className="w-3.5 h-3.5 text-[#0A0A0A]" />
@@ -139,62 +93,8 @@ export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) =>
               </p>
             </div>
 
-            {/* Safe Configuration Form */}
-            <form onSubmit={handleSaveConfig} className="space-y-3 pt-2 border-t border-[rgba(10,10,10,0.12)] text-xs">
-              <div className="text-xs font-bold uppercase tracking-wider text-[#0A0A0A]">Safe Agent Configuration</div>
-              <div>
-                <label className="block text-[#6F6F6B] mb-1">Role Title</label>
-                <input
-                  value={roleEdit}
-                  onChange={(e) => setRoleEdit(e.target.value)}
-                  className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
-                />
-              </div>
-              <div>
-                <label className="block text-[#6F6F6B] mb-1">Description</label>
-                <textarea
-                  rows={2}
-                  value={descEdit}
-                  onChange={(e) => setDescEdit(e.target.value)}
-                  className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[#6F6F6B] mb-1">Provider Override</label>
-                  <select
-                    value={prefProvider}
-                    onChange={(e) => setPrefProvider(e.target.value)}
-                    className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2 py-1.5 text-[#0A0A0A]"
-                  >
-                    <option value="">Workspace Default</option>
-                    {providers.map((p) => (
-                      <option key={p.provider_key} value={p.provider_key}>
-                        {p.display_name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[#6F6F6B] mb-1">Model Override</label>
-                  <input
-                    value={prefModel}
-                    onChange={(e) => setPrefModel(e.target.value)}
-                    placeholder="Default"
-                    className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={saving}
-                className="w-full py-2 px-4 rounded-full bg-[#0A0A0A] text-[#F5F3EF] font-bold uppercase tracking-wider hover:bg-neutral-800 flex items-center justify-center gap-1.5 transition"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {saving ? 'Saving...' : 'Save Agent Settings'}
-              </button>
-              {savedNotice && <div className="text-emerald-800 font-medium text-[11px]">{savedNotice}</div>}
-            </form>
+            {/* Safe Configuration Form: keyed so a refetch never resets unsaved edits */}
+            <AgentConfigForm key={activeAgent.key} agent={activeAgent} providers={providersQuery.data ?? []} />
 
             <div className="space-y-2 pt-2 border-t border-[rgba(10,10,10,0.12)]">
               <div className="text-xs font-bold uppercase tracking-wider text-[#0A0A0A] flex items-center gap-1.5">
@@ -228,17 +128,20 @@ export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) =>
           </div>
 
           {/* Executions & Assigned Tasks */}
-          <div className="lg:col-span-2 space-y-6">
+          <div className="lg:col-span-2">
+            <QueryGate query={detailQuery} what={`${activeAgent.name} history`}>
+              {(detail) => (
+          <div className="space-y-6">
             <div className="bg-[#FAF8F5]/90 border border-[rgba(10,10,10,0.14)] rounded-xl p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold uppercase tracking-wider text-[#0A0A0A] flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-[#0A0A0A]" />
                   Recent Outputs & Execution History
                 </h3>
-                {loading && <span className="text-xs text-[#6F6F6B]">Refreshing...</span>}
+                {detailQuery.isFetching && <span className="text-xs text-[#6F6F6B]">Refreshing...</span>}
               </div>
 
-              {!detail || detail.executions.length === 0 ? (
+              {detail.executions.length === 0 ? (
                 <p className="text-xs text-[#6F6F6B] py-4">
                   No execution history yet for {activeAgent.name}. Run a CEO workflow to delegate tasks.
                 </p>
@@ -278,9 +181,9 @@ export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) =>
 
             <div className="bg-[#FAF8F5]/90 border border-[rgba(10,10,10,0.14)] rounded-xl p-5 space-y-3">
               <h3 className="text-sm font-bold uppercase tracking-wider text-[#0A0A0A]">
-                Assigned Tasks ({detail?.tasks.length || 0})
+                Assigned Tasks ({detail.tasks.length})
               </h3>
-              {!detail || detail.tasks.length === 0 ? (
+              {detail.tasks.length === 0 ? (
                 <p className="text-xs text-[#6F6F6B] py-2">No tasks assigned to {activeAgent.name}.</p>
               ) : (
                 <div className="divide-y divide-[rgba(10,10,10,0.12)]">
@@ -300,8 +203,97 @@ export const AgentsPage: React.FC<Props> = ({ agents, providers, onRefresh }) =>
               )}
             </div>
           </div>
+              )}
+            </QueryGate>
+          </div>
         </div>
       )}
     </div>
+  );
+};
+
+type AgentDraft = Pick<Agent, 'role' | 'description' | 'preferred_provider' | 'preferred_model'>;
+
+const draftFrom = (agent: Agent): AgentDraft => ({
+  role: agent.role,
+  description: agent.description,
+  preferred_provider: agent.preferred_provider || '',
+  preferred_model: agent.preferred_model || '',
+});
+
+/** Draft starts from the agent on mount (the parent keys it by agent) and after a successful save only. */
+const AgentConfigForm: React.FC<{ agent: Agent; providers: ProviderInfo[] }> = ({ agent, providers }) => {
+  const [draft, setDraft] = useState(() => draftFrom(agent));
+  const updateAgent = useUpdateAgent();
+  const notify = useNotify();
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    updateAgent.mutate(
+      { key: agent.key, payload: draft },
+      {
+        onSuccess: (saved) => {
+          setDraft(draftFrom(saved));
+          notify.success(`Saved ${saved.name} configuration.`);
+        },
+      },
+    );
+  };
+
+  return (
+    <form onSubmit={handleSave} className="space-y-3 pt-2 border-t border-[rgba(10,10,10,0.12)] text-xs">
+      <div className="text-xs font-bold uppercase tracking-wider text-[#0A0A0A]">Safe Agent Configuration</div>
+      <div>
+        <label className="block text-[#6F6F6B] mb-1">Role Title</label>
+        <input
+          value={draft.role}
+          onChange={(e) => setDraft({ ...draft, role: e.target.value })}
+          className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
+        />
+      </div>
+      <div>
+        <label className="block text-[#6F6F6B] mb-1">Description</label>
+        <textarea
+          rows={2}
+          value={draft.description}
+          onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+          className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
+        />
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <div>
+          <label className="block text-[#6F6F6B] mb-1">Provider Override</label>
+          <select
+            value={draft.preferred_provider}
+            onChange={(e) => setDraft({ ...draft, preferred_provider: e.target.value })}
+            className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2 py-1.5 text-[#0A0A0A]"
+          >
+            <option value="">Workspace Default</option>
+            {providers.map((p) => (
+              <option key={p.provider_key} value={p.provider_key}>
+                {p.display_name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-[#6F6F6B] mb-1">Model Override</label>
+          <input
+            value={draft.preferred_model}
+            onChange={(e) => setDraft({ ...draft, preferred_model: e.target.value })}
+            placeholder="Default"
+            className="w-full rounded-lg border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] px-2.5 py-1.5 text-[#0A0A0A]"
+          />
+        </div>
+      </div>
+      <button
+        type="submit"
+        disabled={updateAgent.isPending}
+        className="w-full py-2 px-4 rounded-full bg-[#0A0A0A] text-[#F5F3EF] font-bold uppercase tracking-wider hover:bg-neutral-800 flex items-center justify-center gap-1.5 transition"
+      >
+        <Save className="w-3.5 h-3.5" />
+        {updateAgent.isPending ? 'Saving...' : 'Save Agent Settings'}
+      </button>
+    </form>
   );
 };

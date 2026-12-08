@@ -18,9 +18,10 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import type { Tab } from '../navigation';
 
 interface LandingPageProps {
-  onGetStarted: (initialTab?: string) => void;
+  onGetStarted: (tab: Tab) => void;
 }
 
 const PHRASES = ['Shaping Futures', 'Building Tomorrow', 'Commanding Autonomy'];
@@ -43,7 +44,17 @@ const AGENT_MARQUEE = [
   { name: 'COMPANY VAULT', icon: Database, category: 'PERSISTENT MEMORY' },
 ];
 
-const ARCHITECTURE_PILLARS = [
+interface Pillar {
+  id: string;
+  number: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  capabilities: string[];
+  tab: Tab;
+}
+
+const ARCHITECTURE_PILLARS: Pillar[] = [
   {
     id: 'ceo-workspace',
     number: '01',

@@ -4,10 +4,11 @@ import type { Agent, Task } from '../types';
 export const RunwayProjectionChart: React.FC<{
   cashOnHand: number;
   monthlyBurn: number;
-  runwayMonths: number;
+  /** null means zero burn. */
+  runwayMonths: number | null;
 }> = ({ cashOnHand, monthlyBurn, runwayMonths }) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const horizon = Math.min(12, Math.max(6, Math.ceil(runwayMonths)));
+  const horizon = runwayMonths === null ? 12 : Math.min(12, Math.max(6, Math.ceil(runwayMonths)));
   const points = Array.from({ length: horizon + 1 }, (_, m) => ({
     month: m,
     cash: Math.max(0, cashOnHand - monthlyBurn * m),

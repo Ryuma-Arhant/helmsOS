@@ -1,3 +1,6 @@
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonObject = { [key: string]: JsonValue };
+
 export interface TeamMember {
   name: string;
   role: string;
@@ -47,22 +50,28 @@ export interface Workspace {
   assumptions: string[];
   local_repo_path: string;
   remote_repo_url: string;
-  connectors: Record<string, any>;
+  connectors: JsonObject;
   ai_provider: string;
   ai_model: string;
   ai_base_url: string;
   has_api_key: boolean;
   notes: string;
   key_results: KeyResult[];
+  /** False until name and mission are set; the dashboard shows onboarding instead. */
+  is_configured: boolean;
   created_at: string;
   updated_at: string;
 }
 
 export interface ProviderInfo {
-  provider_key: 'gemini' | 'openai' | 'anthropic' | 'local-rule-engine';
+  provider_key: 'bedrock' | 'gemini' | 'openai' | 'anthropic' | 'local-rule-engine';
   display_name: string;
   description: string;
   supported_models: string[];
+  /** Non-empty means the model must be one of these (Bedrock: Haiku-class only). Empty means free text. */
+  allowed_models: string[];
+  /** Only meaningful for bedrock. */
+  region: string | null;
   active_model: string;
   base_url: string;
   has_credentials: boolean;
@@ -85,6 +94,15 @@ export interface ProviderTestResult {
   tested_at: string;
 }
 
+export type ExecutionLimits = {
+  max_agent_calls_per_run: number;
+  max_recursion_depth: number;
+  max_run_duration_seconds: number;
+  max_retries_per_agent: number;
+  max_token_budget_per_run: number;
+  expense_approval_threshold_usd: number;
+};
+
 export interface SystemSettings {
   application: {
     app_name: string;
@@ -102,14 +120,7 @@ export interface SystemSettings {
     execution_mode: string;
     credential_source: string;
   };
-  execution_limits: {
-    max_agent_calls_per_run: number;
-    max_recursion_depth: number;
-    max_run_duration_seconds: number;
-    max_retries_per_agent: number;
-    max_token_budget_per_run: number;
-    expense_approval_threshold_usd: number;
-  };
+  execution_limits: ExecutionLimits;
   security: {
     backend_env_present: boolean;
     credential_encryption: string;
@@ -168,12 +179,12 @@ export interface ApprovalRequest {
   options: string[];
   recommendation: string;
   action_type: string;
-  action_payload: Record<string, any>;
+  action_payload: JsonObject;
   estimated_cost: number;
   status: 'pending' | 'approved' | 'rejected' | 'changes_requested';
   reviewer_note: string;
   execution_status: 'not_executed' | 'executed' | 'failed';
-  execution_result: Record<string, any>;
+  execution_result: JsonObject;
   verified: boolean;
   verification_notes: string;
   created_at: string;
@@ -197,7 +208,7 @@ export interface AgentExecution {
     summary?: string;
     status_note?: string;
   };
-  tool_calls: Array<{ tool: string; ok: boolean; output: Record<string, any> }>;
+  tool_calls: Array<{ tool: string; ok: boolean; output: JsonObject }>;
   status: string;
   verified: boolean;
   verification_report: {
@@ -228,7 +239,7 @@ export interface CEORun {
     rationale?: string;
     selected_agents?: string[];
     steps?: Array<{ step: number; agent: string; goal: string; dormant?: boolean }>;
-    guardrails?: Record<string, any>;
+    guardrails?: JsonObject;
   };
   reality_summary: {
     working_well?: string[];
@@ -282,7 +293,7 @@ export interface ActivityLog {
   event_type: string;
   actor: string;
   summary: string;
-  details: Record<string, any>;
+  details: JsonObject;
   created_at: string;
 }
 
@@ -293,7 +304,7 @@ export interface ReadinessReport {
   warnings: Array<{ area: string; detail: string }>;
   passed_checks: string[];
   recommendations: string[];
-  financial_metrics: Record<string, any>;
+  financial_metrics: JsonObject;
   connector_status: Array<{ name: string; enabled: boolean; status: string }>;
   checked_at: string;
 }
@@ -305,9 +316,11 @@ export interface DashboardSummary {
     total_agents: number;
     running_workflows: number;
     pending_approvals: number;
+    /** Statuses assigned, in_progress, blocked. */
     open_tasks: number;
     completed_tasks: number;
-    runway_months: number;
+    /** null when monthly burn is 0. */
+    runway_months: number | null;
     monthly_burn: number;
     total_runs: number;
   };
@@ -327,4 +340,93 @@ export interface ReportsPayload {
   task_history: Task[];
   approval_history: ApprovalRequest[];
   vault_files: Array<{ path: string; size: number; modified_at: string }>;
+}
+
+export type ProviderKey = ProviderInfo['provider_key'];
+
+export interface AgentDetail {
+  agent: Agent;
+  executions: AgentExecution[];
+  tasks: Task[];
+}
+
+export interface VaultFile {
+  path: string;
+  content: string;
+}
+
+// ---------------------------------------------------------------------------
+// Request payloads
+// ---------------------------------------------------------------------------
+
+export type WorkspaceUpdate = Partial<
+  Pick<
+    Workspace,
+    | 'name'
+    | 'mission'
+    | 'vision'
+    | 'industry'
+    | 'stage'
+    | 'tech_stack'
+    | 'current_objective'
+    | 'budget_total'
+    | 'budget_spent'
+    | 'monthly_burn'
+    | 'cash_on_hand'
+    | 'next_payroll_date'
+    | 'local_repo_path'
+    | 'remote_repo_url'
+    | 'notes'
+    | 'team'
+    | 'departments'
+    | 'key_results'
+    | 'priorities'
+    | 'constraints'
+    | 'assumptions'
+  >
+>;
+
+export interface ProviderUpdate {
+  api_key?: string;
+  clear_api_key?: boolean;
+  model?: string;
+  base_url?: string;
+  region?: string;
+  is_enabled?: boolean;
+  activate?: boolean;
+}
+
+export interface TaskCreate {
+  title: string;
+  description: string;
+  assigned_agent: string;
+  priority: Task['priority'];
+  acceptance_criteria?: string;
+  due_date?: string;
+  dependencies?: string[];
+}
+
+export type TaskUpdate = Partial<TaskCreate & Pick<Task, 'status' | 'result'>>;
+
+export interface ApprovalDecision {
+  decision: 'approved' | 'rejected' | 'changes_requested';
+  reviewer_note: string;
+  /** Replaces the stored payload wholesale (the backend does not merge). */
+  modified_payload?: JsonObject;
+}
+
+export type RunMode = 'objective' | 'question' | 'strategic_analysis' | 'workflow';
+
+export interface RunStart {
+  objective: string;
+  mode: RunMode;
+  workflow_name: string;
+  target_agents: string[] | null;
+}
+
+/** GET /workflows: the workflows the CEO workspace offers. */
+export interface Workflow {
+  key: string;
+  label: string;
+  description: string;
 }

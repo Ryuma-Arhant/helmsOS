@@ -1,89 +1,84 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Building2, CheckCircle2, Database, GitBranch, Plus, Save, Trash2, Users } from 'lucide-react';
-import { api } from '../api/client';
+import { useUpdateWorkspace } from '../api/queries';
+import { formatRunway } from '../format';
 import type { DepartmentInfo, KeyResult, TeamMember, Workspace } from '../types';
 
 interface Props {
   workspace: Workspace;
-  onRefresh: () => void;
+  /** From dashboard metrics; null means no burn (infinite runway). */
+  runwayMonths: number | null;
 }
 
-export const MemoryPage: React.FC<Props> = ({ workspace, onRefresh }) => {
-  const [form, setForm] = useState({
-    name: workspace.name,
-    mission: workspace.mission,
-    vision: workspace.vision,
-    industry: workspace.industry,
-    stage: workspace.stage,
-    tech_stack: workspace.tech_stack,
-    current_objective: workspace.current_objective,
-    budget_total: workspace.budget_total,
-    budget_spent: workspace.budget_spent,
-    monthly_burn: workspace.monthly_burn,
-    cash_on_hand: workspace.cash_on_hand,
-    next_payroll_date: workspace.next_payroll_date,
-    local_repo_path: workspace.local_repo_path,
-    remote_repo_url: workspace.remote_repo_url,
-    notes: workspace.notes,
-  });
+const STAGES: ReadonlyArray<Workspace['stage']> = ['pre-mvp', 'mvp', 'growth', 'scale'];
+const KR_STATUSES: ReadonlyArray<KeyResult['status']> = ['on-track', 'at-risk', 'done', 'blocked'];
 
+/** The form is keyed by workspace id, so a refetch never resets unsaved edits. */
+export const MemoryPage: React.FC<Props> = (props) => <MemoryForm key={props.workspace.id} {...props} />;
+
+const formFrom = (workspace: Workspace) => ({
+  name: workspace.name,
+  mission: workspace.mission,
+  vision: workspace.vision,
+  industry: workspace.industry,
+  stage: workspace.stage,
+  tech_stack: workspace.tech_stack,
+  current_objective: workspace.current_objective,
+  budget_total: workspace.budget_total,
+  budget_spent: workspace.budget_spent,
+  monthly_burn: workspace.monthly_burn,
+  cash_on_hand: workspace.cash_on_hand,
+  next_payroll_date: workspace.next_payroll_date,
+  local_repo_path: workspace.local_repo_path,
+  remote_repo_url: workspace.remote_repo_url,
+  notes: workspace.notes,
+});
+
+const lines = (text: string) => text.split('\n').map((s) => s.trim()).filter(Boolean);
+
+const MemoryForm: React.FC<Props> = ({ workspace, runwayMonths }) => {
+  const [form, setForm] = useState(() => formFrom(workspace));
   const [team, setTeam] = useState<TeamMember[]>(workspace.team);
   const [departments, setDepartments] = useState<DepartmentInfo[]>(workspace.departments);
   const [krs, setKrs] = useState<KeyResult[]>(workspace.key_results);
   const [prioritiesText, setPrioritiesText] = useState(workspace.priorities.join('\n'));
   const [constraintsText, setConstraintsText] = useState(workspace.constraints.join('\n'));
   const [assumptionsText, setAssumptionsText] = useState(workspace.assumptions.join('\n'));
-  const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
+  const updateWorkspace = useUpdateWorkspace();
+  const saving = updateWorkspace.isPending;
 
-  useEffect(() => {
-    setForm({
-      name: workspace.name,
-      mission: workspace.mission,
-      vision: workspace.vision,
-      industry: workspace.industry,
-      stage: workspace.stage,
-      tech_stack: workspace.tech_stack,
-      current_objective: workspace.current_objective,
-      budget_total: workspace.budget_total,
-      budget_spent: workspace.budget_spent,
-      monthly_burn: workspace.monthly_burn,
-      cash_on_hand: workspace.cash_on_hand,
-      next_payroll_date: workspace.next_payroll_date,
-      local_repo_path: workspace.local_repo_path,
-      remote_repo_url: workspace.remote_repo_url,
-      notes: workspace.notes,
-    });
-    setTeam(workspace.team);
-    setDepartments(workspace.departments);
-    setKrs(workspace.key_results);
-    setPrioritiesText(workspace.priorities.join('\n'));
-    setConstraintsText(workspace.constraints.join('\n'));
-    setAssumptionsText(workspace.assumptions.join('\n'));
-  }, [workspace]);
+  const resetFrom = (saved: Workspace) => {
+    setForm(formFrom(saved));
+    setTeam(saved.team);
+    setDepartments(saved.departments);
+    setKrs(saved.key_results);
+    setPrioritiesText(saved.priorities.join('\n'));
+    setConstraintsText(saved.constraints.join('\n'));
+    setAssumptionsText(saved.assumptions.join('\n'));
+  };
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setSavedMsg('');
-    try {
-      await api.updateWorkspace({
+    updateWorkspace.mutate(
+      {
         ...form,
         team,
         departments,
         key_results: krs,
-        priorities: prioritiesText.split('\n').map((s) => s.trim()).filter(Boolean),
-        constraints: constraintsText.split('\n').map((s) => s.trim()).filter(Boolean),
-        assumptions: assumptionsText.split('\n').map((s) => s.trim()).filter(Boolean),
-      });
-      setSavedMsg('Company Memory persisted to SQLite and synchronized to vault/COMPANY_STATE.md.');
-      onRefresh();
-    } finally {
-      setSaving(false);
-    }
+        priorities: lines(prioritiesText),
+        constraints: lines(constraintsText),
+        assumptions: lines(assumptionsText),
+      },
+      {
+        onSuccess: (saved) => {
+          resetFrom(saved);
+          setSavedMsg('Company Memory persisted to SQLite and synchronized to vault/COMPANY_STATE.md.');
+        },
+      },
+    );
   };
-
-  const runway = form.monthly_burn > 0 ? (form.cash_on_hand / form.monthly_burn).toFixed(1) : '∞';
 
   return (
     <form onSubmit={handleSave} className="space-y-6">
@@ -133,7 +128,7 @@ export const MemoryPage: React.FC<Props> = ({ workspace, onRefresh }) => {
           <Field label="Stage">
             <select
               value={form.stage}
-              onChange={(e) => setForm({ ...form, stage: e.target.value as any })}
+              onChange={(e) => setForm({ ...form, stage: STAGES.find((s) => s === e.target.value) ?? form.stage })}
               className="w-full border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] text-[#0A0A0A] rounded-lg px-3 py-2 text-sm"
             >
               <option value="pre-mvp">Pre-MVP</option>
@@ -184,7 +179,7 @@ export const MemoryPage: React.FC<Props> = ({ workspace, onRefresh }) => {
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-bold uppercase tracking-wider text-[#0A0A0A]">Financials & Runway</h2>
           <span className="text-xs font-mono font-bold bg-emerald-950/10 border border-emerald-800/30 px-2.5 py-1 rounded-full text-emerald-900">
-            Runway: {runway} months
+            Runway (saved): {formatRunway(runwayMonths)}
           </span>
         </div>
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4 text-xs">
@@ -294,7 +289,7 @@ export const MemoryPage: React.FC<Props> = ({ workspace, onRefresh }) => {
                 value={kr.status}
                 onChange={(e) => {
                   const copy = [...krs];
-                  copy[idx] = { ...kr, status: e.target.value as any };
+                  copy[idx] = { ...kr, status: KR_STATUSES.find((s) => s === e.target.value) ?? kr.status };
                   setKrs(copy);
                 }}
                 className="col-span-3 md:col-span-2 border border-[rgba(10,10,10,0.2)] bg-[#F5F3EF] text-[#0A0A0A] rounded px-2 py-1.5"
