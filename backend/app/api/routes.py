@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import asyncio
 import json
 from datetime import datetime, timezone
@@ -558,7 +560,10 @@ def update_provider_config(
         if ws.ai_provider == key_norm:
             ws.ai_base_url = cfg.base_url
     if payload.region is not None:
-        cfg.region = payload.region.strip()
+        region = payload.region.strip()
+        if region and not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-\d", region):
+            raise HTTPException(status_code=400, detail=f"'{region}' is not a valid AWS region code (e.g. us-east-1).")
+        cfg.region = region
     if payload.is_enabled is not None:
         cfg.is_enabled = payload.is_enabled
 

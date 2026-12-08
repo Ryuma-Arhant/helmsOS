@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
+from sqlalchemy import update
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -131,14 +135,25 @@ def _money_capture(db: Session, ws: Workspace, _payload: dict[str, Any]) -> dict
     }
 
 
+def _parse_money(payload: dict[str, Any], field: str, default: float = 0.0) -> float:
+    raw = payload.get(field, default)
+    try:
+        value = float(raw if raw not in (None, "") else default)
+    except (TypeError, ValueError):
+        raise ApprovalActionError(f"'{field}' must be a number, got {raw!r}.") from None
+    if not math.isfinite(value) or value < 0:
+        raise ApprovalActionError(f"'{field}' must be a finite, non-negative number, got {raw!r}.")
+    return value
+
+
 def _money_execute(_db: Session, ws: Workspace, payload: dict[str, Any]) -> dict[str, Any]:
-    amount = float(payload.get("amount", 0) or 0)
-    if amount < 0:
-        raise ApprovalActionError("Amount cannot be negative.")
+    amount = _parse_money(payload, "amount")
+    if amount > ws.cash_on_hand:
+        raise ApprovalActionError(f"Insufficient cash: ${amount:,.2f} requested, ${ws.cash_on_hand:,.2f} on hand.")
     ws.budget_spent = round(ws.budget_spent + amount, 2)
     ws.cash_on_hand = round(ws.cash_on_hand - amount, 2)
     if "monthly_burn" in payload:
-        ws.monthly_burn = float(payload["monthly_burn"])
+        ws.monthly_burn = _parse_money(payload, "monthly_burn")
     if "next_payroll_date" in payload:
         ws.next_payroll_date = str(payload["next_payroll_date"])
     return {
@@ -150,7 +165,7 @@ def _money_execute(_db: Session, ws: Workspace, payload: dict[str, Any]) -> dict
 
 
 def _money_verify(db: Session, ws: Workspace, payload: dict[str, Any], before: dict[str, Any], _result: dict[str, Any]) -> tuple[bool, str]:
-    amount = float(payload.get("amount", 0) or 0)
+    amount = _parse_money(payload, "amount")
     cash_after = _workspace_column(db, ws, Workspace.cash_on_hand)
     spent_after = _workspace_column(db, ws, Workspace.budget_spent)
     if abs(cash_after - (before["cash_on_hand"] - amount)) > 0.005:
@@ -297,6 +312,15 @@ def decide(
     approval, workspace = _load(db, approval_id)
     if decision not in DECISION_TRANSITIONS.get(approval.status, frozenset()):
         raise ApprovalError(f"Approval #{approval_id} is '{approval.status}' and cannot be marked '{decision}'.")
+    claimed = db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.id == approval_id, ApprovalRequest.status == approval.status)
+        .values(status=decision)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if claimed != 1:
+        db.rollback()
+        raise ApprovalError(f"Approval #{approval_id} was already decided by another request.")
     try:
         if payload_replacement is not None:
             approval.action_payload_json = payload_replacement
@@ -329,6 +353,16 @@ def execute_approval(db: Session, approval_id: int) -> ExecutionOutcome:
     if approval.status != "approved":
         raise ApprovalNotApproved(f"Authorization denied: approval #{approval_id} has status '{approval.status}' and cannot be executed.")
     if approval.execution_status == "executed":
+        return ExecutionOutcome(approval, already_executed=True)
+    claimed = db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.id == approval_id, ApprovalRequest.execution_status != "executed")
+        .values(execution_status="executed")
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if claimed != 1:
+        db.rollback()
+        db.refresh(approval)
         return ExecutionOutcome(approval, already_executed=True)
     try:
         _apply_action(db, workspace, approval)

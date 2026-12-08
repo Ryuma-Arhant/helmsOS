@@ -26,6 +26,14 @@ LOCAL_ENGINE_MODEL = "deterministic-company-engine-v1"
 # The only models HelmOS may call on Bedrock. Anything else is a configuration error.
 BEDROCK_ALLOWED_MODELS: tuple[str, ...] = ("anthropic.claude-haiku-5-5",)
 
+# Low-tier models only, on every provider. The single source of truth for which model may run where.
+ALLOWED_MODELS: dict[str, tuple[str, ...]] = {
+    "bedrock": BEDROCK_ALLOWED_MODELS,
+    "anthropic": ("claude-haiku-5-5",),
+    "openai": ("gpt-4o-mini",),
+    "gemini": ("gemini-2.5-flash",),
+}
+
 REQUEST_TIMEOUT_SECONDS = 90.0
 ANTHROPIC_MAX_TOKENS = 16000
 JSON_INSTRUCTION = "\n\nRespond ONLY with valid JSON."
@@ -42,21 +50,21 @@ PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "display_name": "Anthropic Claude",
         "description": "Anthropic Claude models via the Anthropic SDK with JSON normalization.",
         "models": ["claude-haiku-5-5"],
-        "allowed_models": [],
+        "allowed_models": list(ALLOWED_MODELS["anthropic"]),
         "default_model": settings.default_anthropic_model,
     },
     "openai": {
         "display_name": "OpenAI",
         "description": "OpenAI GPT / reasoning models or OpenAI-compatible custom endpoints.",
         "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o4-mini"],
-        "allowed_models": [],
+        "allowed_models": list(ALLOWED_MODELS["openai"]),
         "default_model": settings.default_openai_model,
     },
     "gemini": {
         "display_name": "Google Gemini",
         "description": "Google Gemini models via google-genai SDK with structured JSON output.",
         "models": ["gemini-2.5-flash", "gemini-2.0-flash"],
-        "allowed_models": [],
+        "allowed_models": list(ALLOWED_MODELS["gemini"]),
         "default_model": settings.default_gemini_model,
     },
     LOCAL_ENGINE: {
@@ -137,10 +145,12 @@ Transport = Callable[[str, str], Awaitable[Completion]]
 
 def model_rejection(provider_key: str, model: str) -> str:
     """Why `model` may not run on `provider_key`, or "" when it may."""
-    if provider_key == "bedrock" and model not in BEDROCK_ALLOWED_MODELS:
+    allowed = ALLOWED_MODELS.get(provider_key)
+    if allowed is not None and model not in allowed:
+        label = "Bedrock" if provider_key == "bedrock" else provider_key
         return (
-            f"Only Haiku-class models are allowed on Bedrock: '{model}' is not permitted. "
-            f"Allowed: {', '.join(BEDROCK_ALLOWED_MODELS)}."
+            f"Only Haiku-class models are allowed on {label}: '{model}' is not permitted. "
+            f"Allowed: {', '.join(allowed)}."
         )
     return ""
 
