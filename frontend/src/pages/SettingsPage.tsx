@@ -162,16 +162,16 @@ const ProviderCard: React.FC<{ provider: ProviderInfo }> = ({ provider: p }) => 
         <div className="grid sm:grid-cols-2 gap-3 text-xs">
           <div>
             <label className="block text-[#6F6F6B] font-semibold mb-1">Model</label>
-            {p.allowed_models.length > 0 ? (
+            {(p.allowed_models ?? []).length > 0 ? (
               <select
                 value={draft.model}
                 onChange={(e) => setDraft({ ...draft, model: e.target.value })}
                 className={inputClass}
               >
-                {!p.allowed_models.includes(draft.model) && (
+                {!(p.allowed_models ?? []).includes(draft.model) && (
                   <option value={draft.model}>{draft.model || 'Select a model'} (not allowed)</option>
                 )}
-                {p.allowed_models.map((m) => (
+                {(p.allowed_models ?? []).map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
