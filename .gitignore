@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+node_modules/
+frontend/dist/
+dist/
+*.tsbuildinfo
+.npm/
+
+# Runtime Data, Reports & Secrets
+PROGRESS_REPORT.txt
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+*.key
+*.db
+*.sqlite
+*.sqlite3
+data/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
