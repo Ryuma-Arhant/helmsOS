@@ -151,8 +151,13 @@ Each invariant names where it is enforced. These are the claims to test.
 The repository is honest about its own gaps. Confirm or refute each item.
 
 - **The automated test suite is out of date.** `backend/tests/test_helmos_backend.py` fails at import: it references `ModularLLMClient`, which was removed when the provider seam replaced it. It also asserts the old demo company. The frontend has no test runner. The behaviour in section 3 was checked manually against a live server on a fresh database, without a real Bedrock key.
-- **The Haiku-only rule is enforced only for `bedrock`.** The direct `anthropic`, `openai` and `gemini` providers accept any model name.
-- **Approval payloads are not validated numerically.** A non-numeric `amount` on `approve_expense` returns HTTP 500. A non-finite amount such as `1e999` is committed and cash then reads as `null`. Expenses may also drive cash negative.
-- **The Bedrock `region` setting is stored unvalidated** and becomes part of the endpoint hostname.
+- **Cancel is cooperative and lets the in-flight specialist finish its side effects.** A task or vault file can still appear just after `POST /runs/{id}/cancel`.
+- **On LLM providers the chosen workflow's preset agents and `target_agents` steer only the local engine.** The model picks specialists itself.
+- **Approvals whose payload changes nothing** (for example `update_billing` without an amount) are still reported as executed and verified.
+- **Concurrent `POST /tasks` for the same agent prefix** can return 500 on a task-code collision.
+- **Workspace money fields accept negative values**, and `POST /runs` is allowed before onboarding completes.
+- **An existing pre-upgrade database keeps its old company data.** Point `DATA_DIR` at a new directory for a clean start.
+- **The live-run reducer deduplicates events on `(type, timestamp)`**, so events published in the same clock tick can be hidden in the UI. They are still persisted and replayed.
+- **A token or duration budget can stop planned specialists** without an explicit event.
 - **Execution limits are applied to process-global settings.** With several workspaces, the last one applied wins.
 - **The event stream is in-process.** SSE history lives in memory, so run streams do not survive a restart or span several API processes. Runs themselves are persisted.
